@@ -3,7 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"os"
@@ -77,8 +78,8 @@ func runTypewakeTrace(args []string) int {
 		return typewakeUsageError("choose one of --match, --find, --json, or --interactive")
 	}
 	// Split from the right so a Windows drive letter stays part of the path.
-	location, colText, ok := splitTypewakePosition(flags.Arg(0))
-	fileName, lineText, found := splitTypewakePosition(location)
+	location, colText, ok := strings.CutLast(flags.Arg(0), ":")
+	fileName, lineText, found := strings.CutLast(location, ":")
 	line, lineErr := strconv.ParseUint(lineText, 10, 31)
 	col, colErr := strconv.ParseUint(colText, 10, 31)
 	if !ok || !found || fileName == "" || lineErr != nil || colErr != nil || line == 0 || col == 0 {
@@ -143,9 +144,8 @@ func runTypewakeTrace(args []string) int {
 			File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
 			Source: source, Result: result, Events: events, Omitted: omitted,
 		}
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetEscapeHTML(false)
-		if err := encoder.Encode(out); err != nil {
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
 		}
 		return 0
@@ -157,14 +157,6 @@ func runTypewakeTrace(args []string) int {
 	}
 	printTypewakeEvents(events, aliases, find, omitted)
 	return 0
-}
-
-func splitTypewakePosition(text string) (string, string, bool) {
-	colon := strings.LastIndexByte(text, ':')
-	if colon == -1 {
-		return "", "", false
-	}
-	return text[:colon], text[colon+1:], true
 }
 
 func typewakeUsageError(message string) int {

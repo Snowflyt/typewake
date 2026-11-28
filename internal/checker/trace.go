@@ -1,7 +1,8 @@
 package checker
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,23 +18,23 @@ var typewakeFile = os.Getenv("TYPEWAKE_FILE")
 var typewakeSequence atomic.Uint64
 
 type TypewakeEvent struct {
-	Parent    uint64            `json:"parent,omitempty"`
-	Previous  uint64            `json:"previous,omitempty"`
-	AlsoTrue  bool              `json:"alsoTrue,omitempty"`
+	Parent    uint64            `json:"parent,omitzero"`
+	Previous  uint64            `json:"previous,omitzero"`
+	AlsoTrue  bool              `json:"alsoTrue,omitzero"`
 	Alias     string            `json:"alias,omitempty"`
 	Pattern   string            `json:"pattern,omitempty"`
 	Step      uint64            `json:"step"`
 	Kind      string            `json:"kind"`
 	File      string            `json:"file,omitempty"`
-	Line      int               `json:"line,omitempty"`
+	Line      int               `json:"line,omitzero"`
 	Check     string            `json:"check,omitempty"`
 	Extends   string            `json:"extends,omitempty"`
 	Infer     map[string]string `json:"infer,omitempty"`
 	Result    string            `json:"result,omitempty"`
-	CheckID   uint64            `json:"checkId,omitempty"`
-	ExtendsID uint64            `json:"extendsId,omitempty"`
-	InferIDs  map[string]uint64 `json:"inferIds,omitempty"`
-	ResultID  uint64            `json:"resultId,omitempty"`
+	CheckID   uint64            `json:"checkId,omitzero"`
+	ExtendsID uint64            `json:"extendsId,omitzero"`
+	InferIDs  map[string]uint64 `json:"inferIds,omitzero"`
+	ResultID  uint64            `json:"resultId,omitzero"`
 }
 
 type typewakeEvent struct {
@@ -154,7 +155,7 @@ func (e typewakeEvent) emit() {
 		}
 		return
 	}
-	line, err := json.Marshal(e.TypewakeEvent)
+	line, err := json.Marshal(e.TypewakeEvent, json.Deterministic(true), jsontext.EscapeForHTML(true), jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 	if err == nil {
 		fmt.Fprintln(os.Stderr, string(line))
 	}

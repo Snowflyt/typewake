@@ -38,7 +38,7 @@ Only conditional checks that actually run during this evaluation appear in the t
 
 ## Build from source
 
-Install Git, Node.js 22.18 or newer, and Go 1.26.4. Then run:
+Install Git, Node.js 22.18 or newer, and Go 1.27.0 or newer. Then run:
 
 ```sh
 npm ci
