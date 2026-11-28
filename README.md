@@ -45,12 +45,24 @@ npm ci
 npm run setup:upstream
 npm run build
 npm test
-./dist/typewake trace examples/parse.ts:3:15
+./dist/typewake trace test/fixtures/use-site.ts:6:24
 ```
 
 The build uses an overlay on the pinned TypeScript source and also builds a stock checker for comparison tests. It does not change the upstream checkout.
 
-For release archives, install `tar` and run `npm run build -- --release <target>`. Supported targets are `linux-x64`, `darwin-arm64`, and `win32-x64`. Each build writes a `.tar.gz` and a SHA-256 checksum to `dist/`; packaging does not publish anything. The archive includes license texts and upstream notices.
+## Package a release
+
+Install `tar`, then run `npm run build -- --release <target>` for each platform.
+
+| Platform  | Targets                      |
+| --------- | ---------------------------- |
+| macOS 13+ | `darwin-arm64`, `darwin-x64` |
+| Linux     | `linux-arm64`, `linux-x64`   |
+| Windows   | `win32-arm64`, `win32-x64`   |
+
+Each target produces a `.tar.gz` and a SHA-256 checksum in `dist/`. Linux builds are statically linked, so they do not need a glibc-specific or musl-specific package. Archives include license texts and upstream notices.
+
+After building all six, run `npm run pack:npm`. It verifies the archive checksums and writes a CLI tarball plus six platform tarballs to `dist/npm/`. npm installs the binary for its current platform as an optional dependency. To release on npm, publish the six platform packages before the CLI package.
 
 ## License
 
