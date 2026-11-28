@@ -259,6 +259,16 @@ void test("replays checks and their parents at a plain prompt", () => {
   assert.equal(stdout.includes("\u001b"), false);
 });
 
+void test("replays a branch backward and stops at the start", () => {
+  const { status, stderr, stdout } = replay("step\nback\nback\nquit\n");
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(
+    [...stdout.matchAll(/\[([12])\/\d+\]/g)].map((match) => match[1]),
+    ["1", "2", "1"],
+  );
+  assert.match(stdout, /Start of trace\./);
+});
+
 void test("steps over nested checks without moving past the end", () => {
   const { status, stderr, stdout } = replay("next\nstep\nquit\n");
   assert.equal(status, 0, stderr);
