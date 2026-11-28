@@ -50,4 +50,13 @@ npm test
 
 The build uses an overlay on the pinned TypeScript source and also builds a stock checker for comparison tests. It does not change the upstream checkout.
 
-For release archives, install `tar` and run `npm run build -- --release <target>`. Supported targets are `linux-x64`, `darwin-arm64`, and `win32-x64`. Each build writes a `.tar.gz` and a SHA-256 checksum to `dist/`; packaging does not publish anything. Upstream notices are included in the archive.
+For release archives, install `tar` and run `npm run build -- --release <target>`. Supported targets are `linux-x64`, `darwin-arm64`, and `win32-x64`. Each build writes a `.tar.gz` and a SHA-256 checksum to `dist/`; packaging does not publish anything. The archive includes license texts and upstream notices.
+
+## License
+
+Typewake's original source code is subject to the [Mozilla Public License 2.0](LICENSE).
+The source for each release is available under its version tag in the
+[Typewake repository](https://github.com/Snowflyt/typewake).
+
+The bundled TypeScript compiler and Go code retain their upstream licenses;
+see [LICENSES](LICENSES/).
