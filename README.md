@@ -1,6 +1,6 @@
 # Typewake
 
-Typewake records how the TypeScript checker evaluates conditional types. The prototype follows the Go checker in TypeScript 7.0.2, including `infer`, branch selection, and tail-loop transitions.
+Typewake explains how TypeScript resolves a type reference. It runs the Go checker from TypeScript 7.0.2 and records the conditional branches it takes, the inference slots it fills, and the values it returns.
 
 ## Try it
 
@@ -11,13 +11,19 @@ npm ci
 npm run setup:upstream
 npm run build
 npm test
-TYPEWAKE_FILE=demo.ts ./dist/typewake-tsc --ignoreConfig --strict --noEmit test/fixtures/demo.ts
+./dist/typewake-tsc trace test/fixtures/use-site.ts:5:22
 ```
 
-CI builds and tests on Linux, macOS, and Windows.
+Use `typewake-tsc.exe` on Windows. Point at the type name or somewhere inside the reference. The command selects the innermost reference at that position. Lines and columns are 1-based; columns count UTF-16 code units, like an editor. Typewake checks with the nearest `tsconfig.json` above the file, or runs in strict mode on the file if there is no config. Use `--project path/to/tsconfig.json` to pick a different project.
 
-The build applies `patches/7.0.2/checker.patch` to a temporary copy of the upstream checker, then passes that file and the shared trace code to `go build -overlay`. It produces a stock compiler for tests and a separate instrumented compiler in `dist/`.
+- `--match AliasA,AliasB:42` narrows the explanation to the named aliases and optional declaration lines.
+- `--json` includes the recorded events and the number of events omitted by the capture limit. Each event has a step ID; `parent` links nested evaluations, and `previous` links consecutive iterations of the same conditional loop.
+- The text explanation skips deferred checks and shows inference slots for true branches. A false branch can still have slots in JSON: for example, `ParseInt<"bad">` can have `N: number` and still return `never`.
 
-The trace is JSONL on stderr. `TYPEWAKE_FILE` matches the basename of the file declaring the conditional type. An `infer` event field reports the checker slots at the decision, which can include constraint fallbacks. For example, `ParseInt<"bad">` can have `N: number` in the slot and still take the false branch to `never`.
+The trace reports conditional evaluations performed while resolving the selected reference. It may include deferred evaluations. A checker cache hit or a type that does not use conditionals can produce a value without any recorded decisions.
 
-For a new TypeScript version, add its patch and run the trace and stock-compiler comparisons before distributing that version. The prototype supports one version and runs from source; use-site selection and prebuilt distributions are future work.
+## Compiler build
+
+The build applies `patches/7.0.2/compiler.patch` to temporary copies of the upstream checker and command entry point. It uses `go build -overlay` to build an instrumented compiler without modifying the upstream checkout, and builds a stock compiler for comparison tests.
+
+For a new TypeScript version, add its patch and run the trace and stock-compiler comparisons before distributing that version.

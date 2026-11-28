@@ -1,21 +1,36 @@
 --- a/checker.go
 +++ b/checker.go
-@@ -24209,12 +24209,14 @@
+@@ -578,6 +578,7 @@
+ var nextCheckerID atomic.Uint32
+ 
+ type Checker struct {
++	typewake                                    *typewakeCapture
+ 	id                                          uint32
+ 	program                                     Program
+ 	compilerOptions                             *core.CompilerOptions
+@@ -24209,12 +24210,21 @@
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
 +	var wake typewakeEvent
++	capture := c.typewake
++	var parent, previous uint64
++	if capture != nil {
++		parent = capture.active
++		defer func() { capture.active = parent }()
++	}
  	// We loop here for an immediately nested conditional type in the false position, effectively treating
  	// types of the form 'A extends B ? X : C extends D ? Y : E extends F ? Z : ...' as a single construct for
  	// purposes of resolution. We also loop here when resolution of a conditional type ends in resolution of
  	// another (or, through recursion, possibly the same) conditional type. In the potentially tail-recursive
  	// cases we increment the tail recursion counter and stop after 1000 iterations.
  	for {
-+		wake = typewakeStart(root)
++		wake = typewakeStart(root, capture, parent, previous)
++		previous = wake.Step
  		if tailCount == 1000 {
  			c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
  			return c.errorType
-@@ -24235,6 +24237,7 @@
+@@ -24235,6 +24245,7 @@
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -23,7 +38,7 @@
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24254,7 @@
+@@ -24251,6 +24262,7 @@
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -31,7 +46,7 @@
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24291,15 +24295,18 @@
+@@ -24291,15 +24303,18 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -50,7 +65,7 @@
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24316,7 @@
+@@ -24309,6 +24324,7 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -58,7 +73,7 @@
  						continue
  					}
  				}
-@@ -24321,6 +24329,7 @@
+@@ -24321,6 +24337,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -66,7 +81,7 @@
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24339,7 @@
+@@ -24330,6 +24347,7 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -74,7 +89,7 @@
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24347,7 @@
+@@ -24337,6 +24355,7 @@
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -82,7 +97,7 @@
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24357,9 @@
+@@ -24346,8 +24365,9 @@
  		break
  	}
  	if extraTypes != nil {
@@ -93,3 +108,14 @@
  	return result
  }
  
+--- a/main.go
++++ b/main.go
+@@ -19,6 +19,8 @@
+ 	args := os.Args[1:]
+ 	if len(args) > 0 {
+ 		switch args[0] {
++		case "trace":
++			return runTypewakeTrace(args[1:])
+ 		case "--lsp":
+ 			return runLSP(args[1:])
+ 		case "--api":

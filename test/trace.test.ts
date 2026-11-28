@@ -132,3 +132,97 @@ void test("is silent when tracing is disabled", () => {
   assert.equal(status, 0, stdout);
   assert.equal(stderr, "");
 });
+
+type UseSiteTrace = {
+  source: string;
+  result: string;
+  events: (TraceEvent & {
+    alias?: string;
+    file?: string;
+    parent?: number;
+    previous?: number;
+  })[];
+  omitted: number;
+};
+
+function traceAt(fragment: string, ...flags: string[]) {
+  const file = "use-site.ts";
+  const lines = readFileSync(join(fixtures, file), "utf8").split("\n");
+  const line = lines.findIndex((text) => text.includes(fragment));
+  assert.ok(line >= 0, fragment);
+
+  return spawnSync(
+    typewake,
+    ["trace", `${file}:${String(line + 1)}:${String(lines[line].indexOf(fragment) + 1)}`, ...flags],
+    { cwd: fixtures, encoding: "utf8" },
+  );
+}
+
+void test("selects separate references on one line using UTF-16 columns", () => {
+  for (const [input, result, branch] of [
+    ['ParseInt<"42">', "42", "true"],
+    ['ParseInt<"bad">', "never", "false"],
+  ]) {
+    const { status, stderr, stdout } = traceAt(input, "--json");
+    assert.equal(status, 0, stderr);
+    const trace = JSON.parse(stdout) as UseSiteTrace;
+    assert.equal(trace.source, input);
+    assert.equal(trace.result, result);
+    assert.equal(trace.omitted, 0);
+    const concrete = trace.events.filter((event) => event.check?.startsWith('"'));
+    assert.equal(concrete.length, 1);
+    assert.equal(concrete[0].kind, branch);
+    assert.equal(concrete[0].alias, "ParseInt");
+    assert.match(concrete[0].file ?? "", /[\\/]aliases\.ts$/);
+  }
+});
+
+void test("selects the closest enclosing type reference", () => {
+  const { status, stderr, stdout } = traceAt('ParseInt<"7">', "--json");
+  assert.equal(status, 0, stderr);
+  const trace = JSON.parse(stdout) as UseSiteTrace;
+  assert.equal(trace.source, 'ParseInt<"7">');
+  assert.equal(trace.result, "7");
+});
+
+void test("shows tuple values in a focused explanation", () => {
+  const { status, stderr, stdout } = traceAt("DropGuard<[3]>", "--match", "DropGuard:8");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /^DropGuard<\[3\]> → \[\]/);
+  assert.match(stdout, /\[3\] extends \[\.\.\.infer Kept, number\] → true → \[\]/);
+  assert.match(stdout, /Kept = \[\]/);
+});
+
+void test("rejects a position that is not a type reference", () => {
+  const { status, stderr } = traceAt("export type Values");
+  assert.equal(status, 2);
+  assert.match(stderr, /no type reference at that position/);
+});
+
+void test("links nested decisions to the evaluation that requested them", () => {
+  const { status, stderr, stdout } = traceAt('Outer<"a">', "--json");
+  assert.equal(status, 0, stderr);
+  const trace = JSON.parse(stdout) as UseSiteTrace;
+  assert.equal(trace.result, '"a"');
+  const outer = trace.events.find(
+    (event) => event.alias === "Outer" && event.kind === "true" && event.check === '"a"',
+  );
+  const inner = trace.events.find(
+    (event) => event.alias === "Inner" && event.kind === "true" && event.check === '"xa"',
+  );
+  assert.ok(outer);
+  assert.ok(inner);
+  assert.equal(inner.parent, outer.step);
+});
+
+void test("rejects a column inside a surrogate pair", () => {
+  const file = "use-site.ts";
+  const line = readFileSync(join(fixtures, file), "utf8").split("\n")[2];
+  const column = String(line.indexOf("🐈") + 2);
+  const { status, stderr } = spawnSync(typewake, ["trace", `${file}:3:${column}`], {
+    cwd: fixtures,
+    encoding: "utf8",
+  });
+  assert.equal(status, 2);
+  assert.match(stderr, /splits a UTF-16 surrogate pair/);
+});

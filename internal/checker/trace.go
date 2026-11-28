@@ -10,34 +10,87 @@ import (
 	"sync/atomic"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/scanner"
 )
 
 var typewakeFile = os.Getenv("TYPEWAKE_FILE")
 var typewakeSequence atomic.Uint64
 
-type typewakeEvent struct {
-	Step    uint64            `json:"step"`
-	Kind    string            `json:"kind"`
-	File    string            `json:"file,omitempty"`
-	Line    int               `json:"line,omitempty"`
-	Check   string            `json:"check,omitempty"`
-	Extends string            `json:"extends,omitempty"`
-	Infer   map[string]string `json:"infer,omitempty"`
-	Result  string            `json:"result,omitempty"`
+type TypewakeEvent struct {
+	Parent   uint64            `json:"parent,omitempty"`
+	Previous uint64            `json:"previous,omitempty"`
+	Alias    string            `json:"alias,omitempty"`
+	Pattern  string            `json:"pattern,omitempty"`
+	Step     uint64            `json:"step"`
+	Kind     string            `json:"kind"`
+	File     string            `json:"file,omitempty"`
+	Line     int               `json:"line,omitempty"`
+	Check    string            `json:"check,omitempty"`
+	Extends  string            `json:"extends,omitempty"`
+	Infer    map[string]string `json:"infer,omitempty"`
+	Result   string            `json:"result,omitempty"`
 }
 
-func typewakeStart(root *ConditionalRoot) typewakeEvent {
-	if typewakeFile == "" {
+type typewakeEvent struct {
+	TypewakeEvent
+	capture *typewakeCapture
+}
+
+type typewakeCapture struct {
+	active  uint64
+	steps   uint64
+	events  []TypewakeEvent
+	omitted int
+}
+
+func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEvent, int) {
+	capture := &typewakeCapture{events: []TypewakeEvent{}}
+	var t *Type
+	func() {
+		c.typewake = capture
+		defer func() { c.typewake = nil }()
+		t = c.GetTypeAtLocation(node)
+	}()
+
+	// Type printing can make further checker queries. Keep those out of this trace.
+	return c.TypeToString(t), capture.events, capture.omitted
+}
+
+func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, previous uint64) typewakeEvent {
+	if capture == nil && typewakeFile == "" {
 		return typewakeEvent{}
 	}
 	node := root.node.CheckType
 	file := ast.GetSourceFileOfNode(node)
-	if file == nil || filepath.Base(file.FileName()) != typewakeFile {
+	if file == nil || (capture == nil && filepath.Base(file.FileName()) != typewakeFile) {
 		return typewakeEvent{}
 	}
-	text := file.Text()
-	line := strings.Count(text[:node.Pos()], "\n") + 1
-	return typewakeEvent{Step: typewakeSequence.Add(1), File: typewakeFile, Line: line}
+	line := scanner.GetECMALineOfPosition(file, scanner.GetTokenPosOfNode(node, file, false)) + 1
+	if capture == nil {
+		return typewakeEvent{TypewakeEvent: TypewakeEvent{Step: typewakeSequence.Add(1), File: typewakeFile, Line: line}}
+	}
+
+	var name string
+	for declaration := root.node.Parent; declaration != nil; declaration = declaration.Parent {
+		if ast.IsTypeAliasDeclaration(declaration) {
+			name = scanner.GetTextOfNode(declaration.Name())
+			break
+		}
+	}
+	capture.steps++
+	capture.active = capture.steps
+	pattern := scanner.GetTextOfNode(root.node.ExtendsType)
+	if strings.ContainsAny(pattern, "\r\n") || len(pattern) > 120 {
+		// Keep the summary on one line; the original pattern is at the source location.
+		pattern = strings.Join(strings.Fields(pattern), " ")
+	}
+	return typewakeEvent{
+		TypewakeEvent: TypewakeEvent{
+			Step: capture.steps, Parent: parent, Previous: previous, File: file.FileName(),
+			Line: line, Alias: name, Pattern: pattern,
+		},
+		capture: capture,
+	}
 }
 
 func (e typewakeEvent) decision(kind string, check, extends *Type, ctx *InferenceContext) {
@@ -69,7 +122,16 @@ func (e typewakeEvent) outcome(kind string, result *Type) {
 }
 
 func (e typewakeEvent) emit() {
-	line, err := json.Marshal(e)
+	if e.capture != nil {
+		const maxEvents = 10000
+		if len(e.capture.events) < maxEvents {
+			e.capture.events = append(e.capture.events, e.TypewakeEvent)
+		} else {
+			e.capture.omitted++
+		}
+		return
+	}
+	line, err := json.Marshal(e.TypewakeEvent)
 	if err == nil {
 		fmt.Fprintln(os.Stderr, string(line))
 	}
@@ -89,6 +151,30 @@ func typewakeType(t *Type, depth int) string {
 				return strconv.Quote(s)
 			}
 			return data.String()
+		}
+		if t.IsTupleType() {
+			ref := t.AsTypeReference()
+			tuple := ref.target.AsTupleType()
+			args := ref.resolvedTypeArguments
+			if len(args) == len(tuple.elementInfos) && len(args) <= 8 {
+				items := make([]string, len(args))
+				for i, item := range args {
+					items[i] = typewakeType(item, depth+1)
+					switch tuple.elementInfos[i].flags {
+					case ElementFlagsOptional:
+						items[i] += "?"
+					case ElementFlagsRest:
+						items[i] = "..." + items[i] + "[]"
+					case ElementFlagsVariadic:
+						items[i] = "..." + items[i]
+					}
+				}
+				prefix := ""
+				if tuple.readonly {
+					prefix = "readonly "
+				}
+				return prefix + "[" + strings.Join(items, ", ") + "]"
+			}
 		}
 		if t.flags&TypeFlagsUnionOrIntersection != 0 {
 			types := t.AsUnionOrIntersectionType().types
