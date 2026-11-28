@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -17,7 +17,7 @@ type TraceEvent = {
 const fixtures = resolve("test/fixtures");
 const ext = process.platform === "win32" ? ".exe" : "";
 const stock = resolve("dist/stock-tsc" + ext);
-const typewake = resolve("dist/typewake-tsc" + ext);
+const typewake = resolve("dist/typewake" + ext);
 
 function compile(executable: string, args: string[], trace = false) {
   const env = { ...process.env };
@@ -26,7 +26,14 @@ function compile(executable: string, args: string[], trace = false) {
 
   const result = spawnSync(
     executable,
-    ["--ignoreConfig", "--strict", "--pretty", "false", ...args],
+    [
+      ...(executable === typewake ? ["tsc"] : []),
+      "--ignoreConfig",
+      "--strict",
+      "--pretty",
+      "false",
+      ...args,
+    ],
     {
       cwd: fixtures,
       env,
@@ -134,6 +141,12 @@ void test("is silent when tracing is disabled", () => {
 });
 
 type UseSiteTrace = {
+  schemaVersion: number;
+  typewakeVersion: string;
+  typescriptVersion: string;
+  file: string;
+  line: number;
+  column: number;
   source: string;
   result: string;
   events: (TraceEvent & {
@@ -308,4 +321,72 @@ void test("does not classify a sibling returning the same type as nested", () =>
   assert.match(stdout, /Right \(use-site\.ts:17\)/);
   assert.match(stdout, /Left \(use-site\.ts:16\), elsewhere in the trace/);
   assert.doesNotMatch(stdout, /inside this evaluation/);
+});
+
+void test("shows Typewake help and the pinned compiler version", () => {
+  const help = spawnSync(typewake, [], { cwd: fixtures, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
+  const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
+  assert.equal(traceHelp.status, 0);
+  assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
+  const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
+  assert.equal(version.status, 0);
+  assert.equal(version.stdout.trim(), "Typewake 0.1.0 (TypeScript 7.0.2)");
+  const invalid = spawnSync(typewake, ["demo.ts"], { cwd: fixtures, encoding: "utf8" });
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.stderr, /unknown command demo\.ts/);
+});
+
+void test("reports the selected location in versioned JSON", () => {
+  const result = spawnSync(typewake, ["trace", "--json", "use-site.ts:5:23"], {
+    cwd: fixtures,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const trace = JSON.parse(result.stdout) as UseSiteTrace;
+  assert.equal(trace.schemaVersion, 1);
+  assert.equal(trace.typewakeVersion, "0.1.0");
+  assert.equal(trace.typescriptVersion, "7.0.2");
+  assert.match(trace.file, /[\\/]use-site\.ts$/);
+  assert.equal(trace.line, 5);
+  assert.equal(trace.column, 22);
+  assert.equal(trace.result, "[]");
+});
+
+void test("distinguishes unresolved references from a legitimate any type", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-resolve-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(
+    join(dir, "test.ts"),
+    "type Loose = any;\ntype Good = Loose;\ntype Bad = Missing;\n",
+  );
+  const unresolved = spawnSync(typewake, ["trace", "test.ts:3:12", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(unresolved.status, 1);
+  assert.equal(unresolved.stdout, "");
+  assert.match(unresolved.stderr, /could not resolve/);
+  const resolved = spawnSync(typewake, ["trace", "test.ts:2:13", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.equal((JSON.parse(resolved.stdout) as UseSiteTrace).result, "any");
+});
+
+void test("shows both arms of an any check as one replay step", () => {
+  const text = traceAt("PickArm<any>");
+  assert.equal(text.status, 0, text.stderr);
+  assert.equal(text.stdout.match(/PickArm \(use-site/g)?.length, 1);
+  assert.match(text.stdout, /true \+ false → (?:"yes" \| "no"|"no" \| "yes")/);
+
+  const { status, stderr, stdout } = replay("step\nquit\n", "use-site.ts:21:20");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /\[1\/1\] PickArm/);
+  assert.match(stdout, /End of trace/);
 });

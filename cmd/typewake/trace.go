@@ -23,21 +23,49 @@ import (
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
 
+var typewakeVersion = "dev"
+var typewakeCompilerVersion = "unknown"
+
+func printTypewakeHelp() {
+	fmt.Println("Typewake traces how TypeScript resolves a type reference.")
+	fmt.Println()
+	fmt.Println("Usage: typewake trace FILE:LINE:COLUMN [options]")
+	fmt.Println("       typewake --version")
+	fmt.Println()
+	fmt.Println("Run 'typewake trace --help' for trace options.")
+}
+
 func runTypewakeTrace(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: typewake-tsc trace FILE:LINE:COLUMN [--project TSCONFIG] [--match ALIAS[:LINE],... | --find TYPE | --json | --interactive]")
-		return 2
-	}
 	var project, aliases, find string
 	var outputJSON, interactive bool
 	flags := flag.NewFlagSet("trace", flag.ContinueOnError)
+	flags.Usage = func() {
+		fmt.Fprintln(flags.Output(), "Usage: typewake trace FILE:LINE:COLUMN [options]")
+		fmt.Fprintln(flags.Output(), "Line and column are 1-based; columns count UTF-16 code units.")
+		flags.PrintDefaults()
+	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 	flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
 	flags.BoolVar(&outputJSON, "json", false, "emit the complete trace as JSON")
 	flags.BoolVar(&interactive, "interactive", false, "step through the captured trace at a command prompt")
-	if flags.Parse(args[1:]) != nil {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		flags.SetOutput(os.Stdout)
+		flags.Usage()
+		return 0
+	}
+	if len(args) != 0 && !strings.HasPrefix(args[0], "-") {
+		args = append(slices.Clone(args[1:]), args[0])
+	}
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
 		return 2
+	}
+	if flags.NArg() != 1 {
+		flags.Usage()
+		return typewakeUsageError("expected one FILE:LINE:COLUMN")
 	}
 	modes := 0
 	for _, selected := range []bool{aliases != "", find != "", outputJSON, interactive} {
@@ -45,11 +73,11 @@ func runTypewakeTrace(args []string) int {
 			modes++
 		}
 	}
-	if flags.NArg() != 0 || modes > 1 {
+	if modes > 1 {
 		return typewakeUsageError("choose one of --match, --find, --json, or --interactive")
 	}
 	// Split from the right so a Windows drive letter stays part of the path.
-	location, colText, ok := splitTypewakePosition(args[0])
+	location, colText, ok := splitTypewakePosition(flags.Arg(0))
 	fileName, lineText, found := splitTypewakePosition(location)
 	line, lineErr := strconv.ParseUint(lineText, 10, 31)
 	col, colErr := strconv.ParseUint(colText, 10, 31)
@@ -90,16 +118,31 @@ func runTypewakeTrace(args []string) int {
 	}
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
-	defer release()
-	result, events, omitted := c.TypewakeTraceAtLocation(node)
+	result, events, omitted, resolved := c.TypewakeTraceAtLocation(node)
+	release()
+	if !resolved {
+		fmt.Fprintln(os.Stderr, "typewake: checker could not resolve the selected type reference")
+		return 1
+	}
 	source := scanner.GetTextOfNode(node)
 	if outputJSON {
+		startLine, startCol := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
 		out := struct {
-			Source  string                  `json:"source"`
-			Result  string                  `json:"result"`
-			Events  []checker.TypewakeEvent `json:"events"`
-			Omitted int                     `json:"omitted"`
-		}{Source: source, Result: result, Events: events, Omitted: omitted}
+			SchemaVersion     int                     `json:"schemaVersion"`
+			TypewakeVersion   string                  `json:"typewakeVersion"`
+			TypeScriptVersion string                  `json:"typescriptVersion"`
+			File              string                  `json:"file"`
+			Line              int                     `json:"line"`
+			Column            int                     `json:"column"`
+			Source            string                  `json:"source"`
+			Result            string                  `json:"result"`
+			Events            []checker.TypewakeEvent `json:"events"`
+			Omitted           int                     `json:"omitted"`
+		}{
+			SchemaVersion: 1, TypewakeVersion: typewakeVersion, TypeScriptVersion: typewakeCompilerVersion,
+			File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
+			Source: source, Result: result, Events: events, Omitted: omitted,
+		}
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetEscapeHTML(false)
 		if err := encoder.Encode(out); err != nil {
@@ -183,7 +226,7 @@ func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, o
 
 	shown, hidden, deferred := 0, 0, 0
 	for _, event := range events {
-		if event.Kind == "result" || event.Kind == "tail" {
+		if event.Kind == "result" || event.Kind == "tail" || event.Kind == "extra-true" {
 			continue
 		}
 		depth := 0
@@ -225,6 +268,9 @@ func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, o
 
 func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string) {
 	branch := event.Kind
+	if event.AlsoTrue && event.Kind == "false" {
+		branch = "true + false"
+	}
 	if outcome.Kind == "tail" {
 		branch += " (next conditional)"
 	} else if outcome.Result != "" {
@@ -261,6 +307,8 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 		switch event.Kind {
 		case "result", "tail":
 			outcomes[event.Step] = event
+		case "extra-true":
+			continue
 		default:
 			steps[event.Step] = event
 			if event.Kind != "deferred" {

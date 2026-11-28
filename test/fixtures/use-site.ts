@@ -15,3 +15,7 @@ export type Twin = TwinChecks<"a">;
 type TwinChecks<T> = T extends string ? Left<`l${T}`> & Right<`r${T}`> : never;
 type Left<T> = T extends `l${infer Tail}` ? Tail : never;
 type Right<T> = T extends `r${infer Tail}` ? Tail : never;
+
+type PickArm<T> = T extends string ? "yes" : "no";
+
+export type Both = PickArm<any>;

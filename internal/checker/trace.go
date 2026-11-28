@@ -19,6 +19,7 @@ var typewakeSequence atomic.Uint64
 type TypewakeEvent struct {
 	Parent    uint64            `json:"parent,omitempty"`
 	Previous  uint64            `json:"previous,omitempty"`
+	AlsoTrue  bool              `json:"alsoTrue,omitempty"`
 	Alias     string            `json:"alias,omitempty"`
 	Pattern   string            `json:"pattern,omitempty"`
 	Step      uint64            `json:"step"`
@@ -47,7 +48,7 @@ type typewakeCapture struct {
 	omitted int
 }
 
-func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEvent, int) {
+func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEvent, int, bool) {
 	capture := &typewakeCapture{events: []TypewakeEvent{}}
 	var t *Type
 	func() {
@@ -56,8 +57,12 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEve
 		t = c.GetTypeAtLocation(node)
 	}()
 
+	if t == nil || c.isErrorType(t) || t == c.unresolvedType {
+		return "", capture.events, capture.omitted, false
+	}
+
 	// Type printing can make further checker queries. Keep those out of this trace.
-	return c.TypeToString(t), capture.events, capture.omitted
+	return c.TypeToString(t), capture.events, capture.omitted, true
 }
 
 func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, previous uint64) typewakeEvent {
