@@ -369,6 +369,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 			return 0
 		case "help", "h":
 			fmt.Println("step: next recorded branch")
+			fmt.Println("back: previous recorded branch")
 			fmt.Println("next: skip branches nested under this one")
 			fmt.Println("where: show this branch and its enclosing checks")
 			fmt.Println("until ALIAS[:LINE]: jump to a later branch")
@@ -403,6 +404,12 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 				continue
 			}
 		case "step", "s":
+		case "back", "b":
+			if index == 0 {
+				fmt.Println("Start of trace.")
+				continue
+			}
+			next = index - 1
 		case "next", "n":
 			for next < len(decisions) {
 				parent := decisions[next].Parent

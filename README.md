@@ -21,7 +21,7 @@ Point at a type reference or one of its arguments. Typewake selects the innermos
 
 - `--match AliasA,AliasB:42` shows the named aliases and optional declaration lines.
 - `--find '[3]'` shows branches with that exact displayed type in an operand, result, or successful inference slot.
-- `--interactive` opens an ordinary command prompt. Try `step`, `next`, `where`, or `until Alias:42`. Use `help` to list the commands and `quit` to leave. Stepping replays the recorded evaluation without rerunning the checker.
+- `--interactive` opens an ordinary command prompt. Try `step`, `back`, `next`, `where`, or `until Alias:42`. Use `help` to list the commands and `quit` to leave. Stepping replays the recorded evaluation without rerunning the checker.
 - In the prompt, `find TYPE` jumps to a later branch by displayed value. `origin [check|extends|result|NAME]` lists earlier returns with the same checker type. `goto STEP` jumps to one of those steps. Because TypeScript reuses types, a match is a lead rather than proof of where the value came from.
 
 ## JSON and exit status
