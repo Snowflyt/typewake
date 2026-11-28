@@ -24,6 +24,8 @@ Point at a type reference or one of its arguments. Typewake selects the innermos
 - `--interactive` opens an ordinary command prompt. Try `step`, `back`, `next`, `where`, or `until Alias:42`. Use `help` to list the commands and `quit` to leave. Stepping replays the recorded evaluation without rerunning the checker.
 - In the prompt, `find TYPE` jumps to a later branch by displayed value. `origin [check|extends|result|NAME]` lists earlier returns with the same checker type. `goto STEP` jumps to one of those steps. Because TypeScript reuses types, a match is a lead rather than proof of where the value came from.
 
+At the prompt, `why` shows the compiler diagnostic for a failed `extends` comparison. For scripts, read a step number from `--json`, then run `typewake trace FILE:LINE:COLUMN --why STEP --json` to get that step’s branch and diagnostic tree. A check that succeeded or selected both arms without comparing types has no failure diagnostic.
+
 ## JSON and exit status
 
 ```sh

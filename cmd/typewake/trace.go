@@ -38,6 +38,7 @@ func printTypewakeHelp() {
 
 func runTypewakeTrace(args []string) int {
 	var project, aliases, find string
+	var whyID uint64
 	var outputJSON, interactive bool
 	flags := flag.NewFlagSet("trace", flag.ContinueOnError)
 	flags.Usage = func() {
@@ -48,6 +49,14 @@ func runTypewakeTrace(args []string) int {
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 	flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
+	flags.Func("why", "explain a recorded step by number", func(value string) error {
+		step, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || step == 0 {
+			return fmt.Errorf("expected a positive step number")
+		}
+		whyID = step
+		return nil
+	})
 	flags.BoolVar(&outputJSON, "json", false, "emit the complete trace as JSON")
 	flags.BoolVar(&interactive, "interactive", false, "step through the captured trace at a command prompt")
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -69,13 +78,13 @@ func runTypewakeTrace(args []string) int {
 		return typewakeUsageError("expected one FILE:LINE:COLUMN")
 	}
 	modes := 0
-	for _, selected := range []bool{aliases != "", find != "", outputJSON, interactive} {
+	for _, selected := range []bool{aliases != "", find != "", outputJSON && whyID == 0, interactive, whyID != 0} {
 		if selected {
 			modes++
 		}
 	}
 	if modes > 1 {
-		return typewakeUsageError("choose one of --match, --find, --json, or --interactive")
+		return typewakeUsageError("choose one of --match, --find, --json, --interactive, or --why (with optional --json)")
 	}
 	// Split from the right so a Windows drive letter stays part of the path.
 	location, colText, ok := strings.CutLast(flags.Arg(0), ":")
@@ -119,11 +128,19 @@ func runTypewakeTrace(args []string) int {
 	}
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
-	result, events, omitted, resolved := c.TypewakeTraceAtLocation(node)
-	release()
+	defer release()
+	result, events, omitted, resolved, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0)
 	if !resolved {
 		fmt.Fprintln(os.Stderr, "typewake: checker could not resolve the selected type reference")
 		return 1
+	}
+	if whyID != 0 {
+		for _, event := range events {
+			if event.Step == whyID && (event.Kind == "true" || event.Kind == "false" || event.Kind == "deferred") {
+				return printTypewakeWhy(event, why, outputJSON)
+			}
+		}
+		return typewakeUsageError("no recorded decision at step " + strconv.FormatUint(whyID, 10))
 	}
 	source := scanner.GetTextOfNode(node)
 	if outputJSON {
@@ -153,7 +170,7 @@ func runTypewakeTrace(args []string) int {
 
 	fmt.Printf("%s → %s\n", source, result)
 	if interactive {
-		return replayTypewakeTrace(events, omitted)
+		return replayTypewakeTrace(events, omitted, why)
 	}
 	printTypewakeEvents(events, aliases, find, omitted)
 	return 0
@@ -291,7 +308,7 @@ func typewakeAlias(event checker.TypewakeEvent) string {
 	return event.Alias
 }
 
-func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
+func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(uint64) []*ast.Diagnostic) int {
 	var decisions []checker.TypewakeEvent
 	steps := make(map[uint64]checker.TypewakeEvent)
 	outcomes := make(map[uint64]checker.TypewakeEvent)
@@ -372,11 +389,15 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 			fmt.Println("back: previous recorded branch")
 			fmt.Println("next: skip branches nested under this one")
 			fmt.Println("where: show this branch and its enclosing checks")
+			fmt.Println("why: explain the failed comparison at this step")
 			fmt.Println("until ALIAS[:LINE]: jump to a later branch")
 			fmt.Println("find TYPE: jump to a later branch with this displayed type")
 			fmt.Println("origin [check|extends|result|INFER_NAME]: show earlier returns of the same checker type")
 			fmt.Println("goto STEP: jump to a step listed by origin")
 			fmt.Println("quit: leave Typewake")
+			continue
+		case "why":
+			printTypewakeWhy(decisions[index], why, false)
 			continue
 		case "where", "w":
 			for at := decisions[index]; at.Step != 0; at = steps[at.Parent] {
@@ -522,5 +543,57 @@ func printTypewakeOrigins(events []checker.TypewakeEvent, steps map[uint64]check
 			event := group.events[i]
 			fmt.Printf("  step %d: %s (%s:%d), %s\n", event.Step, typewakeAlias(event), tspath.GetBaseFileName(event.File), event.Line, group.label)
 		}
+	}
+}
+
+type typewakeDiagnostic struct {
+	Code    int32                `json:"code"`
+	Message string               `json:"message"`
+	Details []typewakeDiagnostic `json:"details,omitempty"`
+}
+
+func typewakeDiagnostics(messages []*ast.Diagnostic) []typewakeDiagnostic {
+	var details []typewakeDiagnostic
+	for _, message := range messages {
+		details = append(details, typewakeDiagnostic{message.Code(), message.Localize(locale.Default), typewakeDiagnostics(message.MessageChain())})
+	}
+	return details
+}
+
+func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagnostic, outputJSON bool) int {
+	details := typewakeDiagnostics(why(event.Step))
+	note := ""
+	if len(details) == 0 {
+		note = "The checker has no failed comparison to explain at this step."
+		if event.Kind == "false" && !event.AlsoTrue {
+			note = "The checker rejected this comparison but did not provide a diagnostic."
+		}
+	}
+	if outputJSON {
+		out := struct {
+			SchemaVersion int                  `json:"schemaVersion"`
+			Step          uint64               `json:"step"`
+			Branch        string               `json:"branch"`
+			AlsoTrue      bool                 `json:"alsoTrue,omitzero"`
+			Diagnostics   []typewakeDiagnostic `json:"diagnostics,omitempty"`
+			Note          string               `json:"note,omitempty"`
+		}{1, event.Step, event.Kind, event.AlsoTrue, details, note}
+		if err := json.MarshalEncode(jsontext.NewEncoder(os.Stdout, jsontext.AllowInvalidUTF8(true)), out); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+	if note != "" {
+		fmt.Println(note)
+	} else {
+		printTypewakeDiagnostics(details, "  ")
+	}
+	return 0
+}
+
+func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
+	for _, detail := range details {
+		fmt.Println(indent + detail.Message)
+		printTypewakeDiagnostics(detail.Details, indent+"  ")
 	}
 }

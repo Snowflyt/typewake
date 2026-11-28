@@ -14,6 +14,8 @@ import (
 	"github.com/microsoft/typescript-go/internal/scanner"
 )
 
+const typewakeMaxEvents = 10000
+
 var typewakeFile = os.Getenv("TYPEWAKE_FILE")
 var typewakeSequence atomic.Uint64
 
@@ -42,15 +44,24 @@ type typewakeEvent struct {
 	capture *typewakeCapture
 }
 
+type typewakeComparison struct {
+	source, target *Type
+	node           *ast.Node
+}
+
 type typewakeCapture struct {
+	failed  map[uint64]typewakeComparison
 	active  uint64
 	steps   uint64
 	events  []TypewakeEvent
 	omitted int
 }
 
-func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEvent, int, bool) {
+func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (string, []TypewakeEvent, int, bool, func(uint64) []*ast.Diagnostic) {
 	capture := &typewakeCapture{events: []TypewakeEvent{}}
+	if explain {
+		capture.failed = make(map[uint64]typewakeComparison)
+	}
 	var t *Type
 	func() {
 		c.typewake = capture
@@ -59,11 +70,22 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node) (string, []TypewakeEve
 	}()
 
 	if t == nil || c.isErrorType(t) || t == c.unresolvedType {
-		return "", capture.events, capture.omitted, false
+		return "", capture.events, capture.omitted, false, nil
 	}
 
 	// Type printing can make further checker queries. Keep those out of this trace.
-	return c.TypeToString(t), capture.events, capture.omitted, true
+	return c.TypeToString(t), capture.events, capture.omitted, true, func(step uint64) []*ast.Diagnostic {
+		comparison, ok := capture.failed[step]
+		if !ok {
+			return nil
+		}
+		// Request the compiler diagnostic after recording the evaluation, not during it.
+		var messages []*ast.Diagnostic
+		if c.checkTypeRelatedToEx(comparison.source, comparison.target, c.assignableRelation, comparison.node, nil, &messages) {
+			return nil
+		}
+		return messages
+	}
 }
 
 func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, previous uint64) typewakeEvent {
@@ -101,6 +123,14 @@ func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, prev
 		},
 		capture: capture,
 	}
+}
+
+func (e typewakeEvent) permissiveAssignable(c *Checker, source, target *Type, node *ast.Node) bool {
+	assignable := c.isTypeAssignableTo(source, target)
+	if !assignable && e.capture != nil && e.capture.failed != nil && len(e.capture.events) < typewakeMaxEvents {
+		e.capture.failed[e.Step] = typewakeComparison{source, target, node}
+	}
+	return assignable
 }
 
 func (e typewakeEvent) decision(kind string, check, extends *Type, ctx *InferenceContext) {
@@ -147,8 +177,7 @@ func (e typewakeEvent) outcome(kind string, result *Type) {
 
 func (e typewakeEvent) emit() {
 	if e.capture != nil {
-		const maxEvents = 10000
-		if len(e.capture.events) < maxEvents {
+		if len(e.capture.events) < typewakeMaxEvents {
 			e.capture.events = append(e.capture.events, e.TypewakeEvent)
 		} else {
 			e.capture.omitted++

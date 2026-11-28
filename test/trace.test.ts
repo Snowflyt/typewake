@@ -400,3 +400,52 @@ void test("shows both arms of an any check as one replay step", () => {
   assert.match(stdout, /\[1\/1\] PickArm/);
   assert.match(stdout, /End of trace/);
 });
+
+void test("explains the checker diagnostic from a failed conditional comparison", () => {
+  for (const [fragment, message] of [
+    ['AcceptsRequest<{ request: { port: "443"', /The types of 'request[.]port' are incompatible/],
+    ["AcceptsRequest<{ request: { port: number } }>", /Property 'token' is missing/],
+  ] as const) {
+    const traceRun = traceAt(fragment, "--json");
+    assert.equal(traceRun.status, 0, traceRun.stderr);
+    const trace = JSON.parse(traceRun.stdout) as UseSiteTrace;
+    assert.equal(trace.result, "false");
+    const failed = trace.events.find(
+      (event) => event.alias === "AcceptsRequest" && event.kind === "false",
+    );
+    assert.ok(failed);
+    const explanation = traceAt(fragment, "--why", String(failed.step), "--json");
+    assert.equal(explanation.status, 0, explanation.stderr);
+    assert.match(explanation.stdout, /"branch":"false"/);
+    assert.match(explanation.stdout, message);
+    assert.match(explanation.stdout, /"details":\[/);
+  }
+});
+
+void test("a successful comparison has no failure diagnostic and an unknown step is rejected", () => {
+  const fragment = "AcceptsRequest<{ request: { port: number; token: string } }>";
+  const traceRun = traceAt(fragment, "--json");
+  assert.equal(traceRun.status, 0, traceRun.stderr);
+  const trace = JSON.parse(traceRun.stdout) as UseSiteTrace;
+  const accepted = trace.events.find(
+    (event) => event.alias === "AcceptsRequest" && event.kind === "true",
+  );
+  assert.ok(accepted);
+
+  const explanation = traceAt(fragment, "--why", String(accepted.step), "--json");
+  assert.equal(explanation.status, 0, explanation.stderr);
+  assert.match(explanation.stdout, /"branch":"true"/);
+  assert.doesNotMatch(explanation.stdout, /"diagnostics":/);
+  assert.match(explanation.stdout, /no failed comparison/);
+
+  const unknown = traceAt(fragment, "--why", "99999");
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /no recorded decision at step 99999/);
+});
+
+void test("why explains the current replay step without advancing it", () => {
+  const { status, stderr, stdout } = replay("why\nwhy\nquit\n", "use-site.ts:24:25");
+  assert.equal(status, 0, stderr);
+  assert.equal([...stdout.matchAll(/The types of 'request[.]port' are incompatible/g)].length, 2);
+  assert.equal([...stdout.matchAll(/\[\d+\/\d+\]/g)].length, 1);
+});
