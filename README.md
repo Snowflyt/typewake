@@ -22,6 +22,14 @@ Use `typewake-tsc.exe` on Windows. Point at the type name or somewhere inside th
 
 The trace reports conditional evaluations performed while resolving the selected reference. It may include deferred evaluations. A checker cache hit or a type that does not use conditionals can produce a value without any recorded decisions.
 
+## Step through a trace
+
+```sh
+./dist/typewake-tsc trace test/fixtures/use-site.ts:6:24 --interactive
+```
+
+At the `(typewake)` prompt, use `step` for the next recorded branch, `next` to skip nested checks, `where` to see the enclosing checks, and `until Alias:42` to jump to a later branch by source location. Use `quit` or close stdin to leave. The prompt replays one captured evaluation, so stepping does not rerun the checker. For scripts and agents, run the same `trace` command with `--json` instead.
+
 ## Compiler build
 
 The build applies `patches/7.0.2/compiler.patch` to temporary copies of the upstream checker and command entry point. It uses `go build -overlay` to build an instrumented compiler without modifying the upstream checkout, and builds a stock compiler for comparison tests.

@@ -226,3 +226,35 @@ void test("rejects a column inside a surrogate pair", () => {
   assert.equal(status, 2);
   assert.match(stderr, /splits a UTF-16 surrogate pair/);
 });
+
+function replay(commands: string) {
+  return spawnSync(typewake, ["trace", "use-site.ts:6:24", "--interactive"], {
+    cwd: fixtures,
+    encoding: "utf8",
+    input: commands,
+    timeout: 5000,
+  });
+}
+
+void test("replays checks and their parents at a plain prompt", () => {
+  const { status, stderr, stdout } = replay("step\nwhere\nquit\n");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /\[1\/2\] Outer/);
+  assert.match(stdout, /\(typewake\) \[2\/2\] Inner/);
+  assert.match(stdout, /Inner \(use-site\.ts:11\)\r?\n {2}Outer \(use-site\.ts:10\)/);
+  assert.equal(stdout.includes("\u001b"), false);
+});
+
+void test("steps over nested checks without moving past the end", () => {
+  const { status, stderr, stdout } = replay("next\nstep\nquit\n");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /End of trace\./);
+  assert.match(stdout, /\[2\/2\] Inner/);
+});
+
+void test("jumps by alias and line and handles end of input", () => {
+  const { status, stderr, stdout } = replay("until Inner:999\nuntil Inner:11\n");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /No later branch matches Inner:999\./);
+  assert.match(stdout, /\[2\/2\] Inner/);
+});
