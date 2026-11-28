@@ -25,21 +25,28 @@ import (
 
 func runTypewakeTrace(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: typewake-tsc trace FILE:LINE:COLUMN [--project TSCONFIG] [--match ALIAS[:LINE],... | --json | --interactive]")
+		fmt.Fprintln(os.Stderr, "usage: typewake-tsc trace FILE:LINE:COLUMN [--project TSCONFIG] [--match ALIAS[:LINE],... | --find TYPE | --json | --interactive]")
 		return 2
 	}
-	var project, aliases string
+	var project, aliases, find string
 	var outputJSON, interactive bool
 	flags := flag.NewFlagSet("trace", flag.ContinueOnError)
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
+	flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
 	flags.BoolVar(&outputJSON, "json", false, "emit the complete trace as JSON")
 	flags.BoolVar(&interactive, "interactive", false, "step through the captured trace at a command prompt")
 	if flags.Parse(args[1:]) != nil {
 		return 2
 	}
-	if flags.NArg() != 0 || (outputJSON && interactive) || (aliases != "" && (outputJSON || interactive)) {
-		return typewakeUsageError("unexpected arguments; choose at most one of --match, --json, and --interactive")
+	modes := 0
+	for _, selected := range []bool{aliases != "", find != "", outputJSON, interactive} {
+		if selected {
+			modes++
+		}
+	}
+	if flags.NArg() != 0 || modes > 1 {
+		return typewakeUsageError("choose one of --match, --find, --json, or --interactive")
 	}
 	// Split from the right so a Windows drive letter stays part of the path.
 	location, colText, ok := splitTypewakePosition(args[0])
@@ -105,7 +112,7 @@ func runTypewakeTrace(args []string) int {
 	if interactive {
 		return replayTypewakeTrace(events, omitted)
 	}
-	printTypewakeEvents(events, aliases, omitted)
+	printTypewakeEvents(events, aliases, find, omitted)
 	return 0
 }
 
@@ -158,7 +165,7 @@ func typewakeConfig(sys *osSys, cache *tsc.ExtendedConfigCache, fileName, projec
 	return config, nil
 }
 
-func printTypewakeEvents(events []checker.TypewakeEvent, aliases string, omitted int) {
+func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, omitted int) {
 	var matching []string
 	for _, alias := range strings.Split(aliases, ",") {
 		if name := strings.TrimSpace(alias); name != "" {
@@ -193,18 +200,20 @@ func printTypewakeEvents(events []checker.TypewakeEvent, aliases string, omitted
 			hidden++
 			continue
 		}
-		if shown >= 24 {
+		if (find != "" && !typewakeStepHasValue(event, outcomes[event.Step], find)) || shown >= 24 {
 			hidden++
 			continue
 		}
 		shown++
 		indent := strings.Repeat("  ", min(depth, 8)+1)
-		if len(matching) != 0 {
+		if len(matching) != 0 || find != "" {
 			indent = "  "
 		}
 		printTypewakeStep(event, outcomes[event.Step], indent)
 	}
-	if len(events) == 0 {
+	if shown == 0 && find != "" {
+		fmt.Printf("  No recorded branch contains %s.\n", find)
+	} else if len(events) == 0 {
 		fmt.Println("  No conditional evaluation recorded for this reference.")
 	} else if shown == 0 || hidden > 0 {
 		fmt.Printf("  %d other branches, %d deferred checks; --json shows the trace.\n", hidden, deferred)
@@ -285,13 +294,33 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 			}
 			return 0
 		}
-		args := strings.Fields(in.Text())
+		input := strings.TrimSpace(in.Text())
+		args := strings.Fields(input)
 		if len(args) == 0 {
 			continue
 		}
-		if (args[0] != "until" && len(args) != 1) || (args[0] == "until" && len(args) != 2) {
-			fmt.Println("Expected one command. Use 'until ALIAS[:LINE]' to jump.")
-			continue
+		argument := strings.TrimSpace(input[len(args[0]):])
+		switch args[0] {
+		case "until", "goto":
+			if len(args) != 2 {
+				fmt.Println("Usage: until ALIAS[:LINE] or goto STEP")
+				continue
+			}
+		case "find":
+			if argument == "" {
+				fmt.Println("Usage: find TYPE")
+				continue
+			}
+		case "origin":
+			if len(args) > 2 {
+				fmt.Println("Usage: origin [check|extends|result|INFER_NAME]")
+				continue
+			}
+		default:
+			if argument != "" {
+				fmt.Println("This command takes no arguments. Type 'help' for commands.")
+				continue
+			}
 		}
 
 		next := index + 1
@@ -303,6 +332,9 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 			fmt.Println("next: skip branches nested under this one")
 			fmt.Println("where: show this branch and its enclosing checks")
 			fmt.Println("until ALIAS[:LINE]: jump to a later branch")
+			fmt.Println("find TYPE: jump to a later branch with this displayed type")
+			fmt.Println("origin [check|extends|result|INFER_NAME]: show earlier returns of the same checker type")
+			fmt.Println("goto STEP: jump to a step listed by origin")
 			fmt.Println("quit: leave Typewake")
 			continue
 		case "where", "w":
@@ -310,6 +342,26 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 				fmt.Printf("  %s (%s:%d)\n", typewakeAlias(at), tspath.GetBaseFileName(at.File), at.Line)
 			}
 			continue
+		case "origin":
+			printTypewakeOrigins(events, steps, decisions[index], outcomes[decisions[index].Step], argument)
+			continue
+		case "find":
+			for next < len(decisions) && !typewakeStepHasValue(decisions[next], outcomes[decisions[next].Step], argument) {
+				next++
+			}
+			if next == len(decisions) {
+				fmt.Println("No later branch contains " + argument + ".")
+				continue
+			}
+		case "goto":
+			step, err := strconv.ParseUint(argument, 10, 64)
+			if err == nil {
+				next = slices.IndexFunc(decisions, func(event checker.TypewakeEvent) bool { return event.Step == step })
+			}
+			if err != nil || next < 0 {
+				fmt.Println("No resolved branch with step " + argument + ".")
+				continue
+			}
 		case "step", "s":
 		case "next", "n":
 			for next < len(decisions) {
@@ -345,5 +397,83 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int) int {
 		}
 		index = next
 		show()
+	}
+}
+
+func typewakeStepHasValue(event, outcome checker.TypewakeEvent, value string) bool {
+	if value == event.Check || value == event.Extends || value == outcome.Result {
+		return true
+	}
+	if event.Kind == "true" {
+		for _, inferred := range event.Infer {
+			if value == inferred {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func printTypewakeOrigins(events []checker.TypewakeEvent, steps map[uint64]checker.TypewakeEvent, decision, outcome checker.TypewakeEvent, role string) {
+	var id uint64
+	var value string
+	switch role {
+	case "", "check":
+		id, value = decision.CheckID, decision.Check
+	case "extends":
+		id, value = decision.ExtendsID, decision.Extends
+	case "result":
+		id, value = outcome.ResultID, outcome.Result
+	default:
+		if decision.Kind == "true" {
+			id, value = decision.InferIDs[role], decision.Infer[role]
+		}
+	}
+	if id == 0 {
+		fmt.Println("No recorded value for that slot.")
+		return
+	}
+
+	// A check may have resolved through several iterations of the same conditional.
+	chain := make(map[uint64]bool)
+	for step := decision.Step; step != 0; step = steps[step].Previous {
+		chain[step] = true
+	}
+
+	var nested, elsewhere []checker.TypewakeEvent
+	for _, event := range events {
+		if event.Step == decision.Step && (role != "result" && event.Kind == decision.Kind || role == "result" && event.Kind == "result") {
+			break
+		}
+		if event.Kind != "result" || event.ResultID != id || steps[event.Step].Kind == "deferred" {
+			continue
+		}
+		parent := event.Parent
+		for parent != 0 && !chain[parent] {
+			parent = steps[parent].Parent
+		}
+		if parent != 0 {
+			nested = append(nested, event)
+		} else {
+			elsewhere = append(elsewhere, event)
+		}
+	}
+	if len(nested)+len(elsewhere) == 0 {
+		fmt.Printf("No earlier conditional returned %s (type #%d).\n", value, id)
+		return
+	}
+
+	fmt.Printf("Earlier returns of %s (type #%d; shared type identity can have multiple sources):\n", value, id)
+	for _, group := range []struct {
+		label  string
+		events []checker.TypewakeEvent
+	}{
+		{"inside this evaluation", nested},
+		{"elsewhere in the trace", elsewhere},
+	} {
+		for i := len(group.events) - 1; i >= max(0, len(group.events)-3); i-- {
+			event := group.events[i]
+			fmt.Printf("  step %d: %s (%s:%d), %s\n", event.Step, typewakeAlias(event), tspath.GetBaseFileName(event.File), event.Line, group.label)
+		}
 	}
 }

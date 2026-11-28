@@ -17,7 +17,8 @@ npm test
 Use `typewake-tsc.exe` on Windows. Point at the type name or somewhere inside the reference. The command selects the innermost reference at that position. Lines and columns are 1-based; columns count UTF-16 code units, like an editor. Typewake checks with the nearest `tsconfig.json` above the file, or runs in strict mode on the file if there is no config. Use `--project path/to/tsconfig.json` to pick a different project.
 
 - `--match AliasA,AliasB:42` narrows the explanation to the named aliases and optional declaration lines.
-- `--json` includes the recorded events and the number of events omitted by the capture limit. Each event has a step ID; `parent` links nested evaluations, and `previous` links consecutive iterations of the same conditional loop.
+- `--find '[3]'` shows branches with this exact displayed type in a check, result, or successful inference slot.
+- `--json` includes the recorded events and the number of events omitted by the capture limit. Each event has a step ID; `parent` links nested evaluations, and `previous` links consecutive iterations of the same conditional loop. The `checkId`, `extendsId`, `inferIds`, and `resultId` fields identify checker types within this one run.
 - The text explanation skips deferred checks and shows inference slots for true branches. A false branch can still have slots in JSON: for example, `ParseInt<"bad">` can have `N: number` and still return `never`.
 
 The trace reports conditional evaluations performed while resolving the selected reference. It may include deferred evaluations. A checker cache hit or a type that does not use conditionals can produce a value without any recorded decisions.
@@ -29,6 +30,8 @@ The trace reports conditional evaluations performed while resolving the selected
 ```
 
 At the `(typewake)` prompt, use `step` for the next recorded branch, `next` to skip nested checks, `where` to see the enclosing checks, and `until Alias:42` to jump to a later branch by source location. Use `quit` or close stdin to leave. The prompt replays one captured evaluation, so stepping does not rerun the checker. For scripts and agents, run the same `trace` command with `--json` instead.
+
+Use `find [3]` to jump to a later branch without knowing its alias. At a branch, `origin` looks for earlier conditional returns with the same checker type as its left operand. Use `origin extends`, `origin result`, or `origin NAME` for the right operand, result, or a named inference slot. `goto STEP` jumps to a step listed by `origin`. TypeScript reuses type identities, so an earlier match is a lead, not proof that one branch supplied the value to the other.
 
 ## Compiler build
 

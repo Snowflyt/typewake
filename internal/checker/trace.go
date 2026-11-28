@@ -17,18 +17,22 @@ var typewakeFile = os.Getenv("TYPEWAKE_FILE")
 var typewakeSequence atomic.Uint64
 
 type TypewakeEvent struct {
-	Parent   uint64            `json:"parent,omitempty"`
-	Previous uint64            `json:"previous,omitempty"`
-	Alias    string            `json:"alias,omitempty"`
-	Pattern  string            `json:"pattern,omitempty"`
-	Step     uint64            `json:"step"`
-	Kind     string            `json:"kind"`
-	File     string            `json:"file,omitempty"`
-	Line     int               `json:"line,omitempty"`
-	Check    string            `json:"check,omitempty"`
-	Extends  string            `json:"extends,omitempty"`
-	Infer    map[string]string `json:"infer,omitempty"`
-	Result   string            `json:"result,omitempty"`
+	Parent    uint64            `json:"parent,omitempty"`
+	Previous  uint64            `json:"previous,omitempty"`
+	Alias     string            `json:"alias,omitempty"`
+	Pattern   string            `json:"pattern,omitempty"`
+	Step      uint64            `json:"step"`
+	Kind      string            `json:"kind"`
+	File      string            `json:"file,omitempty"`
+	Line      int               `json:"line,omitempty"`
+	Check     string            `json:"check,omitempty"`
+	Extends   string            `json:"extends,omitempty"`
+	Infer     map[string]string `json:"infer,omitempty"`
+	Result    string            `json:"result,omitempty"`
+	CheckID   uint64            `json:"checkId,omitempty"`
+	ExtendsID uint64            `json:"extendsId,omitempty"`
+	InferIDs  map[string]uint64 `json:"inferIds,omitempty"`
+	ResultID  uint64            `json:"resultId,omitempty"`
 }
 
 type typewakeEvent struct {
@@ -100,13 +104,24 @@ func (e typewakeEvent) decision(kind string, check, extends *Type, ctx *Inferenc
 	e.Kind = kind
 	e.Check = typewakeType(check, 0)
 	e.Extends = typewakeType(extends, 0)
+	if e.capture != nil {
+		e.CheckID = uint64(check.id)
+		e.ExtendsID = uint64(extends.id)
+	}
 	if ctx != nil {
 		for _, inference := range ctx.inferences {
 			if inference.inferredType != nil {
 				if e.Infer == nil {
 					e.Infer = make(map[string]string)
 				}
-				e.Infer[ast.SymbolName(inference.typeParameter.symbol)] = typewakeType(inference.inferredType, 0)
+				name := ast.SymbolName(inference.typeParameter.symbol)
+				e.Infer[name] = typewakeType(inference.inferredType, 0)
+				if e.capture != nil {
+					if e.InferIDs == nil {
+						e.InferIDs = make(map[string]uint64)
+					}
+					e.InferIDs[name] = uint64(inference.inferredType.id)
+				}
 			}
 		}
 	}
@@ -117,6 +132,9 @@ func (e typewakeEvent) outcome(kind string, result *Type) {
 	if e.Step != 0 {
 		e.Kind = kind
 		e.Result = typewakeType(result, 0)
+		if e.capture != nil && result != nil {
+			e.ResultID = uint64(result.id)
+		}
 		e.emit()
 	}
 }

@@ -141,6 +141,7 @@ type UseSiteTrace = {
     file?: string;
     parent?: number;
     previous?: number;
+    resultId?: number;
   })[];
   omitted: number;
 };
@@ -227,8 +228,8 @@ void test("rejects a column inside a surrogate pair", () => {
   assert.match(stderr, /splits a UTF-16 surrogate pair/);
 });
 
-function replay(commands: string) {
-  return spawnSync(typewake, ["trace", "use-site.ts:6:24", "--interactive"], {
+function replay(commands: string, location = "use-site.ts:6:24") {
+  return spawnSync(typewake, ["trace", location, "--interactive"], {
     cwd: fixtures,
     encoding: "utf8",
     input: commands,
@@ -257,4 +258,54 @@ void test("jumps by alias and line and handles end of input", () => {
   assert.equal(status, 0, stderr);
   assert.match(stdout, /No later branch matches Inner:999\./);
   assert.match(stdout, /\[2\/2\] Inner/);
+});
+
+void test("finds branches by a displayed tuple value", () => {
+  const { status, stderr, stdout } = traceAt("DropGuard<[3]>", "--find", "[3]");
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /DropGuard \(use-site\.ts:8\)/);
+  assert.match(stdout, /Kept = \[\]/);
+
+  const replayed = replay('find "xa"\nquit\n');
+  assert.equal(replayed.status, 0, replayed.stderr);
+  assert.match(replayed.stdout, /\[2\/2\] Inner/);
+});
+
+void test("lists earlier returns before the current result, with a jump target", () => {
+  const origin = replay("origin result\nquit\n");
+  assert.equal(origin.status, 0, origin.stderr);
+  assert.match(origin.stdout, /shared type identity can have multiple sources/);
+  const step = /step (\d+): Inner \(use-site\.ts:11\), inside this evaluation/.exec(origin.stdout);
+  assert.ok(step);
+
+  const jumped = replay(`goto ${step[1]}\norigin result\nquit\n`);
+  assert.equal(jumped.status, 0, jumped.stderr);
+  assert.match(jumped.stdout, /\[2\/2\] Inner/);
+  assert.match(jumped.stdout, /No earlier conditional returned "a"/);
+});
+
+void test("exports checker identity separately from the display string", () => {
+  const { status, stderr, stdout } = traceAt('Outer<"a">', "--json");
+  assert.equal(status, 0, stderr);
+  const trace = JSON.parse(stdout) as UseSiteTrace;
+  const inner = trace.events.find(
+    (event) => event.alias === "Inner" && event.kind === "result" && event.result === '"a"',
+  );
+  const resolvedOuter = trace.events.find(
+    (event) => event.alias === "Outer" && event.kind === "result" && event.result === '"a"',
+  );
+  assert.ok(resolvedOuter?.resultId);
+  assert.ok(inner?.resultId);
+  assert.equal(resolvedOuter.resultId, inner.resultId);
+});
+
+void test("does not classify a sibling returning the same type as nested", () => {
+  const { status, stderr, stdout } = replay(
+    'find "ra"\norigin result\nquit\n',
+    "use-site.ts:13:20",
+  );
+  assert.equal(status, 0, stderr);
+  assert.match(stdout, /Right \(use-site\.ts:17\)/);
+  assert.match(stdout, /Left \(use-site\.ts:16\), elsewhere in the trace/);
+  assert.doesNotMatch(stdout, /inside this evaluation/);
 });
