@@ -1,0 +1,34 @@
+{
+  "name": "typewake",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "config": {
+    "typescriptVersion": "7.0.2",
+    "typescriptCommit": "1e4744d68260a7cb91b62b12edc3f6a2187faaf1"
+  },
+  "scripts": {
+    "setup:upstream": "node --input-type=module -e \"import { execFileSync } from 'node:child_process'; const version = process.env.npm_package_config_typescriptVersion; execFileSync( 'git', [ 'clone', '--depth', '1', '--branch', 'v' + version, '--filter=blob:none', '--sparse', 'https://github.com/microsoft/TypeScript.git', '.work/upstream', ], { stdio: 'inherit' }, ); execFileSync('git', ['-C', '.work/upstream', 'sparse-checkout', 'set', 'tsc'], { stdio: 'inherit', });\"",
+    "build": "node --input-type=module -e \"import { execFileSync } from 'node:child_process'; import { copyFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'; import { resolve } from 'node:path'; const upstream = realpathSync('.work/upstream'); const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: upstream, encoding: 'utf8', }).trim(); if (commit !== process.env.npm_package_config_typescriptCommit) { throw new Error('Unexpected TypeScript checkout: ' + commit); } const version = process.env.npm_package_config_typescriptVersion; const checker = resolve(upstream, 'tsc/internal/checker/checker.go'); const overlay = resolve('.work/overlay'); const replacement = resolve(overlay, 'checker.go'); mkdirSync(overlay, { recursive: true }); mkdirSync('dist', { recursive: true }); copyFileSync(checker, replacement); execFileSync( 'git', ['apply', '--directory=.work/overlay', 'patches/' + version + '/checker.patch'], { stdio: 'inherit', }, ); const files = { [checker]: replacement, [resolve(upstream, 'tsc/internal/checker/typewake_trace.go')]: resolve( 'internal/checker/trace.go', ), }; const manifest = resolve(overlay, 'overlay.json'); writeFileSync(manifest, JSON.stringify({ Replace: files }, null, 2)); const ext = process.platform === 'win32' ? '.exe' : ''; const options = { cwd: resolve(upstream, 'tsc'), stdio: 'inherit', env: { ...process.env, CGO_ENABLED: '0' }, }; execFileSync('go', ['build', '-o', resolve('dist/stock-tsc' + ext), './cmd/tsgo'], options); execFileSync( 'go', ['build', '-overlay', manifest, '-o', resolve('dist/typewake-tsc' + ext), './cmd/tsgo'], options, );\"",
+    "test": "node --test test/trace.test.ts",
+    "typecheck": "node node_modules/typescript7/bin/tsc --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "lint:fix": "eslint . --fix --max-warnings 0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint:commit": "commitlint"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^20.5.3",
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^24.19.4",
+    "eslint": "^9.39.5",
+    "prettier": "^3.10.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "typescript7": "npm:typescript@^7.0.2"
+  }
+}
