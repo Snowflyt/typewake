@@ -19,3 +19,8 @@ type Right<T> = T extends `r${infer Tail}` ? Tail : never;
 type PickArm<T> = T extends string ? "yes" : "no";
 
 export type Both = PickArm<any>;
+
+type AcceptsRequest<T> = T extends { request: { port: number; token: string } } ? true : false;
+export type WrongPort = AcceptsRequest<{ request: { port: "443"; token: string } }>;
+export type MissingToken = AcceptsRequest<{ request: { port: number } }>;
+export type ValidRequest = AcceptsRequest<{ request: { port: number; token: string } }>;

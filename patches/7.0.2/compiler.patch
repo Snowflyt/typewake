@@ -46,7 +46,14 @@
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24291,15 +24303,19 @@
+@@ -24285,21 +24297,25 @@
+-			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown == 0 && (checkType.flags&TypeFlagsAny != 0 || !c.isTypeAssignableTo(c.getPermissiveInstantiation(checkType), c.getPermissiveInstantiation(inferredExtendsType))) {
++			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown == 0 && (checkType.flags&TypeFlagsAny != 0 || !wake.permissiveAssignable(c, c.getPermissiveInstantiation(checkType), c.getPermissiveInstantiation(inferredExtendsType), root.node.ExtendsType)) {
+ 				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
+ 				// distributive conditional type applied to the constraint of a type variable, include trueType if
+ 				// there are possible values of the check type that are also possible values of the extends type.
+ 				// We use a reverse assignability check as it is less expensive than the comparable relationship
+ 				// and avoids false positives of a non-empty intersection check.
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
