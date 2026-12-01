@@ -1,6 +1,6 @@
 # Typewake
 
-Typewake traces TypeScript's conditional type evaluation at a source location. It uses the checker from TypeScript 7.0.2, including its actual branch decisions and `infer` slots.
+Typewake traces TypeScript's conditional type evaluation at a source location. It uses the checker from TypeScript 7.0.2, including its actual branch decisions and `infer` slots. The `call` command explains rejected call arguments.
 
 ## Try it
 
@@ -26,7 +26,18 @@ Point at a type reference or one of its arguments. Typewake selects the innermos
 
 At the prompt, `why` shows the compiler diagnostic for a failed `extends` comparison. For scripts, read a step number from `--json`, then run `typewake trace FILE:LINE:COLUMN --why STEP --json` to get that step’s branch and diagnostic tree. A check that succeeded or selected both arms without comparing types has no failure diagnostic.
 
-## JSON and exit status
+## Rejected call arguments
+
+```sh
+./typewake call src/api.ts:42:18 --project tsconfig.json
+./typewake call src/api.ts:42:18 --project tsconfig.json --json
+```
+
+Point at the rejected argument or the callee. Typewake checks the source file in compiler order and selects the innermost call at that position. It shows the actual argument type, the parameter type used in the failed check, and known type parameter bindings for the rejected signature. `contextual-return` means the checker retained inference candidates from the call's expected return type. The signature eventually cached for the call can use different bindings.
+
+Call JSON includes `schemaVersion`, the source location and text, `rejected` argument records, and checker `diagnostics` inside the call span. These are checker diagnostics before compiler directive filtering. A successful inspection exits 0 even if the call has errors. This command records ordinary positional argument mismatches; it does not explain rest-argument, arity, or JSX failures.
+
+## Conditional trace JSON and exit status
 
 ```sh
 ./typewake trace examples/parse.ts:3:15 --json

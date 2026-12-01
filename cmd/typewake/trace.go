@@ -28,37 +28,44 @@ var typewakeVersion = "dev"
 var typewakeCompilerVersion = "unknown"
 
 func printTypewakeHelp() {
-	fmt.Println("Typewake traces how TypeScript resolves a type reference.")
+	fmt.Println("Typewake traces TypeScript type references and rejected call arguments.")
 	fmt.Println()
 	fmt.Println("Usage: typewake trace FILE:LINE:COLUMN [options]")
+	fmt.Println("       typewake call FILE:LINE:COLUMN [options]")
 	fmt.Println("       typewake --version")
 	fmt.Println()
-	fmt.Println("Run 'typewake trace --help' for trace options.")
+	fmt.Println("Run 'typewake trace --help' or 'typewake call --help' for options.")
 }
 
-func runTypewakeTrace(args []string) int {
+func runTypewakeTrace(args []string, call bool) int {
+	command := "trace"
+	if call {
+		command = "call"
+	}
 	var project, aliases, find string
 	var whyID uint64
 	var outputJSON, interactive bool
-	flags := flag.NewFlagSet("trace", flag.ContinueOnError)
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: typewake trace FILE:LINE:COLUMN [options]")
+		fmt.Fprintf(flags.Output(), "Usage: typewake %s FILE:LINE:COLUMN [options]\n", command)
 		fmt.Fprintln(flags.Output(), "Line and column are 1-based; columns count UTF-16 code units.")
 		flags.PrintDefaults()
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
-	flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
-	flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
-	flags.Func("why", "explain a recorded step by number", func(value string) error {
-		step, err := strconv.ParseUint(value, 10, 64)
-		if err != nil || step == 0 {
-			return fmt.Errorf("expected a positive step number")
-		}
-		whyID = step
-		return nil
-	})
-	flags.BoolVar(&outputJSON, "json", false, "emit the complete trace as JSON")
-	flags.BoolVar(&interactive, "interactive", false, "step through the captured trace at a command prompt")
+	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
+	if !call {
+		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
+		flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
+		flags.Func("why", "explain a recorded step by number", func(value string) error {
+			step, err := strconv.ParseUint(value, 10, 64)
+			if err != nil || step == 0 {
+				return fmt.Errorf("expected a positive step number")
+			}
+			whyID = step
+			return nil
+		})
+		flags.BoolVar(&interactive, "interactive", false, "step through the captured trace at a command prompt")
+	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		flags.SetOutput(os.Stdout)
 		flags.Usage()
@@ -120,6 +127,17 @@ func runTypewakeTrace(args []string) int {
 		return typewakeUsageError("column is outside the line or splits a UTF-16 surrogate pair")
 	}
 	node := astnav.GetTouchingToken(file, position)
+	if call {
+		for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
+			node = node.Parent
+		}
+		if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+			return typewakeUsageError("no call at that position")
+		}
+		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
+		defer release()
+		return printTypewakeCall(c, file, node, outputJSON)
+	}
 	for node != nil && !ast.IsTypeReferenceNode(node) {
 		node = node.Parent
 	}
@@ -596,4 +614,54 @@ func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 		fmt.Println(indent + detail.Message)
 		printTypewakeDiagnostics(detail.Details, indent+"  ")
 	}
+}
+
+func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
+	rejections, diagnostics := c.TypewakeCheckCall(context.Background(), node)
+	start := scanner.GetTokenPosOfNode(node, file, false)
+	line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
+	source := scanner.GetTextOfNode(node)
+	details := []*ast.Diagnostic{}
+	for _, diagnostic := range compiler.SortAndDeduplicateDiagnostics(diagnostics) {
+		if diagnostic.Pos() >= start && diagnostic.End() <= node.End() {
+			details = append(details, diagnostic)
+		}
+	}
+
+	if outputJSON {
+		out := struct {
+			SchemaVersion int                                `json:"schemaVersion"`
+			File          string                             `json:"file"`
+			Line          int                                `json:"line"`
+			Column        int                                `json:"column"`
+			Source        string                             `json:"source"`
+			Rejected      []checker.TypewakeRejectedArgument `json:"rejected"`
+			Diagnostics   []typewakeDiagnostic               `json:"diagnostics"`
+		}{1, file.FileName(), line + 1, int(col) + 1, source, rejections, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...)}
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+
+	fmt.Println(source)
+	for _, diagnostic := range details {
+		fmt.Printf("  TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
+	}
+	for _, item := range rejections {
+		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
+		for _, arg := range item.Bindings {
+			if arg.Origin == "" {
+				fmt.Printf("    %s = %s\n", arg.Name, arg.Type)
+			} else {
+				fmt.Printf("    %s = %s (%s)\n", arg.Name, arg.Type, arg.Origin)
+			}
+		}
+		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
+	}
+	if len(rejections) == 0 {
+		fmt.Println("  No rejected argument recorded for this call.")
+	}
+	return 0
 }
