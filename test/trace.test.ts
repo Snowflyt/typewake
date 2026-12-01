@@ -449,3 +449,80 @@ void test("why explains the current replay step without advancing it", () => {
   assert.equal([...stdout.matchAll(/The types of 'request[.]port' are incompatible/g)].length, 2);
   assert.equal([...stdout.matchAll(/\[\d+\/\d+\]/g)].length, 1);
 });
+
+void test("records the argument and inferred binding from the rejected attempt", () => {
+  function inspect(line: number, column: number) {
+    const { status, stdout, stderr, error } = spawnSync(
+      typewake,
+      [
+        "call",
+        `call.ts:${String(line)}:${String(column)}`,
+        "--project",
+        "call-project.json",
+        "--json",
+      ],
+      { cwd: fixtures, encoding: "utf8" },
+    );
+    if (error) throw error;
+    assert.equal(status, 0, stderr);
+    return JSON.parse(stdout) as {
+      source: string;
+      rejected: {
+        line: number;
+        column: number;
+        index: number;
+        argument: string;
+        actual: string;
+        expected: string;
+        bindings?: { name: string; type: string; origin?: string }[];
+      }[];
+      diagnostics: { code: number }[];
+    };
+  }
+
+  const inferred = inspect(15, 23);
+  assert.equal(inferred.source, 'request("x", data)');
+  assert.deepEqual(
+    inferred.diagnostics.map(({ code }) => code),
+    [2345],
+  );
+  const [rejection] = inferred.rejected;
+  assert.equal(inferred.rejected.length, 1);
+  assert.ok(rejection);
+  assert.equal(rejection.argument, "data");
+  assert.equal(rejection.line, 15);
+  assert.equal(rejection.column, 23);
+  assert.equal(rejection.index, 2);
+  assert.equal(rejection.actual, "{ value: number; }");
+  assert.equal(rejection.expected, "undefined");
+  assert.deepEqual(
+    rejection.bindings?.find(({ name }) => name === "T"),
+    {
+      name: "T",
+      type: "string",
+      origin: "contextual-return",
+    },
+  );
+
+  const explicit = inspect(19, 11);
+  assert.deepEqual(explicit.rejected, []);
+  assert.deepEqual(explicit.diagnostics, []);
+
+  const mismatch = inspect(23, 13);
+  assert.equal(mismatch.rejected[0]?.actual, '"wrong"');
+  assert.equal(mismatch.rejected[0]?.expected, "number");
+  assert.equal(mismatch.rejected[0]?.bindings, undefined);
+});
+
+void test("preserves stock diagnostics with call tracing instrumentation installed", () => {
+  const args = ["--noEmit", "call.ts"];
+  const stockResult = compile(stock, args);
+  const wakeResult = compile(typewake, args);
+
+  assert.equal(stockResult.status, 1);
+  assert.equal(wakeResult.status, stockResult.status);
+  assert.equal(wakeResult.stdout, stockResult.stdout);
+  assert.match(wakeResult.stdout, /call\.ts\(15,23\): error TS2345/);
+  assert.match(wakeResult.stdout, /call\.ts\(23,13\): error TS2345/);
+  assert.equal(wakeResult.stderr, "");
+});

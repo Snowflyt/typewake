@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -248,4 +249,90 @@ func typewakeType(t *Type, depth int) string {
 		}
 	}
 	return fmt.Sprintf("%s#%d", t.flags, t.id)
+}
+
+type TypewakeCallBinding struct {
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Origin string `json:"origin,omitempty"`
+}
+
+type TypewakeRejectedArgument struct {
+	Line     int                   `json:"line"`
+	Column   int                   `json:"column"`
+	Index    int                   `json:"index"`
+	Argument string                `json:"argument"`
+	Actual   string                `json:"actual"`
+	Expected string                `json:"expected"`
+	Bindings []TypewakeCallBinding `json:"bindings,omitempty"`
+}
+
+type typewakeCallCapture struct {
+	node       *ast.Node
+	bindings   map[*Signature][]typewakeCallBinding
+	rejections []typewakeRejectedArgument
+}
+
+type typewakeCallBinding struct {
+	name   string
+	value  *Type
+	origin string
+}
+
+type typewakeRejectedArgument struct {
+	node             *ast.Node
+	index            int
+	actual, expected *Type
+	bindings         []typewakeCallBinding
+}
+
+func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inference *InferenceContext, args []*Type) {
+	bindings := make([]typewakeCallBinding, len(candidate.typeParameters))
+	for i, param := range candidate.typeParameters {
+		origin := ""
+		if inference == nil {
+			if i < len(capture.node.TypeArguments()) {
+				origin = "explicit"
+			}
+		} else {
+			info := inference.inferences[i]
+			if hasInferenceCandidates(info) && info.priority&InferencePriorityReturnType != 0 {
+				origin = "contextual-return"
+			}
+		}
+		bindings[i] = typewakeCallBinding{ast.SymbolName(param.symbol), args[i], origin}
+	}
+	capture.bindings[instance] = bindings
+}
+
+func (capture *typewakeCallCapture) reject(signature *Signature, node *ast.Node, index int, actual, expected *Type) {
+	capture.rejections = append(capture.rejections, typewakeRejectedArgument{
+		node: node, index: index, actual: actual, expected: expected, bindings: capture.bindings[signature],
+	})
+}
+
+func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) ([]TypewakeRejectedArgument, []*ast.Diagnostic) {
+	file := ast.GetSourceFileOfNode(call)
+	var diagnostics []*ast.Diagnostic
+	capture := &typewakeCallCapture{node: call, bindings: make(map[*Signature][]typewakeCallBinding)}
+	func() {
+		c.typewakeCall = capture
+		defer func() { c.typewakeCall = nil }()
+		// A type query can resolve this call in a different order than a normal check.
+		diagnostics = c.GetDiagnostics(ctx, file)
+	}()
+
+	rejections := make([]TypewakeRejectedArgument, 0, len(capture.rejections))
+	for _, item := range capture.rejections {
+		line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(item.node, file, false))
+		out := TypewakeRejectedArgument{
+			Line: line + 1, Column: int(column) + 1, Index: item.index + 1, Argument: scanner.GetTextOfNode(item.node),
+			Actual: c.TypeToString(item.actual), Expected: c.TypeToString(item.expected),
+		}
+		for _, binding := range item.bindings {
+			out.Bindings = append(out.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
+		}
+		rejections = append(rejections, out)
+	}
+	return rejections, diagnostics
 }
