@@ -267,10 +267,25 @@ type TypewakeRejectedArgument struct {
 	Bindings []TypewakeCallBinding `json:"bindings,omitempty"`
 }
 
+type TypewakeCall struct {
+	ContextualType  string                     `json:"contextualType,omitempty"`
+	InferenceSource string                     `json:"inferenceSource,omitempty"`
+	ReturnType      string                     `json:"returnType"`
+	Bindings        []TypewakeCallBinding      `json:"bindings,omitempty"`
+	EnclosingReturn string                     `json:"enclosingReturn,omitempty"`
+	Rejected        []TypewakeRejectedArgument `json:"rejected"`
+}
+
+type typewakeCallAttempt struct {
+	bindings        []typewakeCallBinding
+	inferenceSource *Type
+}
+
 type typewakeCallCapture struct {
-	node       *ast.Node
-	bindings   map[*Signature][]typewakeCallBinding
-	rejections []typewakeRejectedArgument
+	node          *ast.Node
+	attempts      map[*Signature]typewakeCallAttempt
+	returnSources map[*InferenceContext]*Type
+	rejections    []typewakeRejectedArgument
 }
 
 type typewakeCallBinding struct {
@@ -302,19 +317,23 @@ func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inferen
 		}
 		bindings[i] = typewakeCallBinding{ast.SymbolName(param.symbol), args[i], origin}
 	}
-	capture.bindings[instance] = bindings
+	capture.attempts[instance] = typewakeCallAttempt{bindings, capture.returnSources[inference]}
 }
 
 func (capture *typewakeCallCapture) reject(signature *Signature, node *ast.Node, index int, actual, expected *Type) {
 	capture.rejections = append(capture.rejections, typewakeRejectedArgument{
-		node: node, index: index, actual: actual, expected: expected, bindings: capture.bindings[signature],
+		node: node, index: index, actual: actual, expected: expected, bindings: capture.attempts[signature].bindings,
 	})
 }
 
-func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) ([]TypewakeRejectedArgument, []*ast.Diagnostic) {
+func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (TypewakeCall, *ast.Node, []*ast.Diagnostic) {
 	file := ast.GetSourceFileOfNode(call)
 	var diagnostics []*ast.Diagnostic
-	capture := &typewakeCallCapture{node: call, bindings: make(map[*Signature][]typewakeCallBinding)}
+	capture := &typewakeCallCapture{
+		node:          call,
+		attempts:      make(map[*Signature]typewakeCallAttempt),
+		returnSources: make(map[*InferenceContext]*Type),
+	}
 	func() {
 		c.typewakeCall = capture
 		defer func() { c.typewakeCall = nil }()
@@ -322,17 +341,38 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) ([]Type
 		diagnostics = c.GetDiagnostics(ctx, file)
 	}()
 
-	rejections := make([]TypewakeRejectedArgument, 0, len(capture.rejections))
+	out := TypewakeCall{Rejected: make([]TypewakeRejectedArgument, 0, len(capture.rejections))}
+	selected := c.getResolvedSignature(call, nil, CheckModeNormal)
+	out.ReturnType = c.TypeToString(c.getReturnTypeOfSignature(selected))
+	if contextual := c.getContextualType(call, ContextFlagsNone); contextual != nil {
+		out.ContextualType = c.TypeToString(contextual)
+	}
+	attempt := capture.attempts[selected]
+	if attempt.inferenceSource != nil {
+		out.InferenceSource = c.TypeToString(attempt.inferenceSource)
+	}
+	for _, binding := range attempt.bindings {
+		out.Bindings = append(out.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
+	}
+
+	enclosing := call.Parent
+	for enclosing != nil && !ast.IsFunctionLike(enclosing) {
+		enclosing = enclosing.Parent
+	}
+	if enclosing != nil {
+		out.EnclosingReturn = c.TypeToString(c.getReturnTypeOfSignature(c.getSignatureFromDeclaration(enclosing)))
+	}
+
 	for _, item := range capture.rejections {
 		line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(item.node, file, false))
-		out := TypewakeRejectedArgument{
+		rejected := TypewakeRejectedArgument{
 			Line: line + 1, Column: int(column) + 1, Index: item.index + 1, Argument: scanner.GetTextOfNode(item.node),
 			Actual: c.TypeToString(item.actual), Expected: c.TypeToString(item.expected),
 		}
 		for _, binding := range item.bindings {
-			out.Bindings = append(out.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
+			rejected.Bindings = append(rejected.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
 		}
-		rejections = append(rejections, out)
+		out.Rejected = append(out.Rejected, rejected)
 	}
-	return rejections, diagnostics
+	return out, enclosing, diagnostics
 }
