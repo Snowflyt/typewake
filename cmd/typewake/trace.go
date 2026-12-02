@@ -617,27 +617,45 @@ func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 }
 
 func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
-	rejections, diagnostics := c.TypewakeCheckCall(context.Background(), node)
+	call, enclosing, diagnostics := c.TypewakeCheckCall(context.Background(), node)
 	start := scanner.GetTokenPosOfNode(node, file, false)
 	line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
 	source := scanner.GetTextOfNode(node)
 	details := []*ast.Diagnostic{}
+	enclosingDetails := []*ast.Diagnostic{}
 	for _, diagnostic := range compiler.SortAndDeduplicateDiagnostics(diagnostics) {
 		if diagnostic.Pos() >= start && diagnostic.End() <= node.End() {
 			details = append(details, diagnostic)
+			continue
+		}
+		if diagnostic.Pos() <= start && diagnostic.End() >= node.End() {
+			enclosingDetails = append(enclosingDetails, diagnostic)
+			continue
+		}
+		if enclosing != nil {
+			for ancestor := node.Parent; ancestor != nil; ancestor = ancestor.Parent {
+				if diagnostic.Pos() == scanner.GetTokenPosOfNode(ancestor, file, false) {
+					enclosingDetails = append(enclosingDetails, diagnostic)
+					break
+				}
+				if ancestor == enclosing {
+					break
+				}
+			}
 		}
 	}
 
 	if outputJSON {
 		out := struct {
-			SchemaVersion int                                `json:"schemaVersion"`
-			File          string                             `json:"file"`
-			Line          int                                `json:"line"`
-			Column        int                                `json:"column"`
-			Source        string                             `json:"source"`
-			Rejected      []checker.TypewakeRejectedArgument `json:"rejected"`
-			Diagnostics   []typewakeDiagnostic               `json:"diagnostics"`
-		}{1, file.FileName(), line + 1, int(col) + 1, source, rejections, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...)}
+			SchemaVersion int    `json:"schemaVersion"`
+			File          string `json:"file"`
+			Line          int    `json:"line"`
+			Column        int    `json:"column"`
+			Source        string `json:"source"`
+			checker.TypewakeCall
+			Diagnostics          []typewakeDiagnostic `json:"diagnostics"`
+			EnclosingDiagnostics []typewakeDiagnostic `json:"enclosingDiagnostics,omitempty"`
+		}{1, file.FileName(), line + 1, int(col) + 1, source, call, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...), typewakeDiagnostics(enclosingDetails)}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
@@ -646,10 +664,34 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	}
 
 	fmt.Println(source)
+	if call.ContextualType != "" {
+		label := "contextual type"
+		if call.ContextualType == call.InferenceSource {
+			label = "contextual type used for return inference"
+		}
+		fmt.Printf("  %s: %s\n", label, call.ContextualType)
+	}
+	if call.InferenceSource != "" && call.InferenceSource != call.ContextualType {
+		fmt.Printf("  return inference from: %s\n", call.InferenceSource)
+	}
+	for _, binding := range call.Bindings {
+		if binding.Origin == "" {
+			fmt.Printf("  %s = %s\n", binding.Name, binding.Type)
+		} else {
+			fmt.Printf("  %s = %s (%s)\n", binding.Name, binding.Type, binding.Origin)
+		}
+	}
+	fmt.Printf("  call returns: %s\n", call.ReturnType)
+	if call.EnclosingReturn != "" {
+		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)
+	}
+	for _, diagnostic := range enclosingDetails {
+		fmt.Printf("  enclosing TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
+	}
 	for _, diagnostic := range details {
 		fmt.Printf("  TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
 	}
-	for _, item := range rejections {
+	for _, item := range call.Rejected {
 		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
 		for _, arg := range item.Bindings {
 			if arg.Origin == "" {
@@ -660,7 +702,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
 	}
-	if len(rejections) == 0 {
+	if len(call.Rejected) == 0 {
 		fmt.Println("  No rejected argument recorded for this call.")
 	}
 	return 0

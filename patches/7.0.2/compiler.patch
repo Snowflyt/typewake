@@ -41,7 +41,17 @@ index b639d48..c4555ce 100644
  				return false
  			}
  		}
-@@ -24209,12 +24220,21 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -9406,6 +9417,9 @@ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args [
+ 					} else {
+ 						inferenceSourceType = instantiatedType
+ 					}
++					if capture := c.typewakeCall; capture != nil && capture.node == node {
++						capture.returnSources[context] = inferenceSourceType
++					}
+ 					// Inferences made from return types have lower priority than all other inferences.
+ 					c.inferTypes(context.inferences, inferenceSourceType, inferenceTargetType, InferencePriorityReturnType, false)
+ 				}
+@@ -24209,12 +24223,21 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
@@ -63,7 +73,7 @@ index b639d48..c4555ce 100644
  		if tailCount == 1000 {
  			c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
  			return c.errorType
-@@ -24235,6 +24255,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24235,6 +24258,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -71,7 +81,7 @@ index b639d48..c4555ce 100644
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24272,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24251,6 +24275,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -79,7 +89,7 @@ index b639d48..c4555ce 100644
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24282,7 +24304,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24282,7 +24307,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -88,7 +98,7 @@ index b639d48..c4555ce 100644
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24313,19 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24291,15 +24316,19 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -108,7 +118,7 @@ index b639d48..c4555ce 100644
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24335,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24309,6 +24338,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -116,7 +126,7 @@ index b639d48..c4555ce 100644
  						continue
  					}
  				}
-@@ -24321,6 +24348,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24321,6 +24351,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -124,7 +134,7 @@ index b639d48..c4555ce 100644
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24358,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24330,6 +24361,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -132,7 +142,7 @@ index b639d48..c4555ce 100644
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24366,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24337,6 +24369,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -140,7 +150,7 @@ index b639d48..c4555ce 100644
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24376,9 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24346,8 +24379,9 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  		break
  	}
  	if extraTypes != nil {

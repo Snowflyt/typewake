@@ -526,3 +526,73 @@ void test("preserves stock diagnostics with call tracing instrumentation install
   assert.match(wakeResult.stdout, /call\.ts\(23,13\): error TS2345/);
   assert.equal(wakeResult.stderr, "");
 });
+
+void test("explains contextual return inference even when no argument was rejected", () => {
+  function inspect(line: number, column: number) {
+    const { status, stdout, stderr, error } = spawnSync(
+      typewake,
+      [
+        "call",
+        `call-context.ts:${String(line)}:${String(column)}`,
+        "--project",
+        "call-context-project.json",
+        "--json",
+      ],
+      { cwd: fixtures, encoding: "utf8" },
+    );
+    if (error) throw error;
+    assert.equal(status, 0, stderr);
+    return JSON.parse(stdout) as {
+      contextualType: string;
+      inferenceSource?: string;
+      returnType: string;
+      enclosingReturn: string;
+      bindings?: { name: string; type: string; origin?: string }[];
+      rejected: unknown[];
+      diagnostics: { code: number }[];
+      enclosingDiagnostics?: { code: number }[];
+    };
+  }
+
+  const bad = inspect(2, 50);
+  assert.match(bad.contextualType, /NoInfer<R>/);
+  assert.match(bad.inferenceSource ?? "", /NoInfer<R>/);
+  assert.match(bad.returnType, /NoInfer<R>/);
+  assert.equal(bad.enclosingReturn, bad.returnType);
+  assert.deepEqual(bad.bindings, [
+    {
+      name: "T",
+      type: "number | NoInfer<R>",
+      origin: "contextual-return",
+    },
+  ]);
+  assert.deepEqual(bad.rejected, []);
+  assert.deepEqual(
+    bad.diagnostics.map(({ code }) => code),
+    [2322],
+  );
+  assert.equal(bad.enclosingDiagnostics, undefined);
+
+  const plain = inspect(3, 47);
+  assert.equal(plain.contextualType, "number | PromiseLike<number>");
+  assert.equal(plain.returnType, "Promise<number>");
+  assert.equal(plain.enclosingDiagnostics, undefined);
+
+  const explicit = inspect(4, 55);
+  assert.equal(explicit.contextualType, bad.contextualType);
+  assert.equal(explicit.inferenceSource, undefined);
+  assert.equal(explicit.returnType, "Promise<number>");
+  assert.deepEqual(explicit.bindings, [{ name: "T", type: "number", origin: "explicit" }]);
+  assert.equal(explicit.enclosingDiagnostics, undefined);
+});
+
+void test("keeps stock diagnostics for contextual call returns", () => {
+  const args = ["--noEmit", "--target", "es2022", "call-context.ts"];
+  const stockResult = compile(stock, args);
+  const wakeResult = compile(typewake, args);
+
+  assert.equal(stockResult.status, 1);
+  assert.equal(wakeResult.status, stockResult.status);
+  assert.equal(wakeResult.stdout, stockResult.stdout);
+  assert.match(wakeResult.stdout, /call-context\.ts\(2,\d+\): error TS2322/);
+});
