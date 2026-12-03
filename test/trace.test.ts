@@ -207,6 +207,32 @@ void test("shows tuple values in a focused explanation", () => {
   assert.match(stdout, /Kept = \[\]/);
 });
 
+void test("distinguishes a mapped tuple from an object with tuple-like properties", () => {
+  for (const [input, shape, result] of [
+    ["KeepSlots<[first: number, second: string]>", "tuple", "[first: boolean, second: boolean]"],
+    [
+      "RemapSlots<[first: number, second: string]>",
+      "object",
+      "RemapSlots<[first: number, second: string]>",
+    ],
+  ]) {
+    const run = traceAt(input, "--json");
+    assert.equal(run.status, 0, run.stderr);
+    const trace = JSON.parse(run.stdout) as UseSiteTrace & {
+      resultShape?: string;
+      expandedResult?: string;
+    };
+    assert.equal(trace.result, result);
+    assert.equal(trace.resultShape, shape);
+    assert.deepEqual(trace.events, []);
+    if (shape === "tuple") {
+      assert.equal(trace.expandedResult, undefined);
+    } else {
+      assert.match(trace.expandedResult ?? "", /length: 2/);
+    }
+  }
+});
+
 void test("rejects a position that is not a type reference", () => {
   const { status, stderr } = traceAt("export type Values");
   assert.equal(status, 2);

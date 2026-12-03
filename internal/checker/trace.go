@@ -58,7 +58,7 @@ type typewakeCapture struct {
 	omitted int
 }
 
-func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (string, []TypewakeEvent, int, bool, func(uint64) []*ast.Diagnostic) {
+func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, []TypewakeEvent, int, func(uint64) []*ast.Diagnostic) {
 	capture := &typewakeCapture{events: []TypewakeEvent{}}
 	if explain {
 		capture.failed = make(map[uint64]typewakeComparison)
@@ -71,11 +71,10 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (string,
 	}()
 
 	if t == nil || c.isErrorType(t) || t == c.unresolvedType {
-		return "", capture.events, capture.omitted, false, nil
+		return nil, capture.events, capture.omitted, nil
 	}
 
-	// Type printing can make further checker queries. Keep those out of this trace.
-	return c.TypeToString(t), capture.events, capture.omitted, true, func(step uint64) []*ast.Diagnostic {
+	return t, capture.events, capture.omitted, func(step uint64) []*ast.Diagnostic {
 		comparison, ok := capture.failed[step]
 		if !ok {
 			return nil

@@ -72,6 +72,8 @@ JSON uses schema version 1. `diagnostics` contains checker diagnostics overlappi
 
 Stdout contains one JSON object on success. Schema version 1 includes `typewakeVersion`, `typescriptVersion`, the selected node's `file`, `line` and `column`, `source`, `result`, `events`, and `omitted`. `omitted` counts events beyond the capture limit. Event IDs `step`, `parent`, and `previous` link decisions, nested checks, and consecutive iterations of one conditional loop. `checkId`, `extendsId`, `inferIds`, and `resultId` identify checker types within a single run.
 
+`resultShape` reports whether an object result is a `tuple`, `array`, or `object`. When expanding an aliased object changes its display, `expandedResult` adds a bounded checker rendering; it may abbreviate members.
+
 The result `never` is a successful trace. typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. The command traces the selected reference; it does not run a full project diagnostic pass.
 
 Only conditional checks that actually run during this evaluation appear in the trace. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
