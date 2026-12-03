@@ -32,16 +32,13 @@ func printTypewakeHelp() {
 	fmt.Println()
 	fmt.Println("Usage: typewake trace FILE:LINE:COLUMN [options]")
 	fmt.Println("       typewake call FILE:LINE:COLUMN [options]")
+	fmt.Println("       typewake relation FILE:LINE:COLUMN [options]")
 	fmt.Println("       typewake --version")
 	fmt.Println()
-	fmt.Println("Run 'typewake trace --help' or 'typewake call --help' for options.")
+	fmt.Println("Run a command with --help for its options.")
 }
 
-func runTypewakeTrace(args []string, call bool) int {
-	command := "trace"
-	if call {
-		command = "call"
-	}
+func runTypewakeTrace(args []string, command string) int {
 	var project, aliases, find string
 	var whyID uint64
 	var outputJSON, interactive bool
@@ -53,7 +50,7 @@ func runTypewakeTrace(args []string, call bool) int {
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
-	if !call {
+	if command == "trace" {
 		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 		flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
 		flags.Func("why", "explain a recorded step by number", func(value string) error {
@@ -126,8 +123,13 @@ func runTypewakeTrace(args []string, call bool) int {
 	if actualLine != l || actualColumn != core.UTF16Offset(col-1) {
 		return typewakeUsageError("column is outside the line or splits a UTF-16 surrogate pair")
 	}
+	if command == "relation" {
+		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
+		defer release()
+		return printTypewakeRelations(c, file, l, outputJSON)
+	}
 	node := astnav.GetTouchingToken(file, position)
-	if call {
+	if command == "call" {
 		for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
 			node = node.Parent
 		}
@@ -707,6 +709,39 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	}
 	if len(call.Rejected) == 0 && len(call.CandidateMismatches) == 0 {
 		fmt.Println("  No rejected argument recorded for this call.")
+	}
+	return 0
+}
+
+func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, outputJSON bool) int {
+	hits, omitted := c.TypewakeRelationAtLine(context.Background(), file, line)
+	if outputJSON {
+		out := struct {
+			SchemaVersion int                           `json:"schemaVersion"`
+			File          string                        `json:"file"`
+			Line          int                           `json:"line"`
+			Hits          []checker.TypewakeRelationHit `json:"hits"`
+			Omitted       int                           `json:"omitted"`
+		}{1, file.FileName(), line + 1, hits, omitted}
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+	if len(hits) == 0 {
+		fmt.Printf("No cross-pair relation cache hit recorded on line %d.\n", line+1)
+	}
+	for _, hit := range hits {
+		outcome := "rejected"
+		if hit.Accepted {
+			outcome = "accepted"
+		}
+		fmt.Printf("%d:%d %s %s: %s → %s\n", hit.At.Line, hit.At.Column, hit.Relation, outcome, hit.At.Source, hit.At.Target)
+		fmt.Printf("  cached at %d:%d: %s → %s\n", hit.From.Line, hit.From.Column, hit.From.Source, hit.From.Target)
+	}
+	if omitted != 0 {
+		fmt.Printf("%d additional hits omitted\n", omitted)
 	}
 	return 0
 }

@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "strict": true, "moduleDetection": "force" },
+  "include": ["relation-*.ts"]
+}

@@ -664,3 +664,68 @@ export function check<T, U, E>(
     assert.equal(wakeRun.stderr, stockRun.stderr);
   }
 });
+
+void test("relation records the earlier assignability result it actually consumed", () => {
+  const primed = relation("relation-primed.ts", 6);
+  assert.ok(
+    primed.some(
+      (hit) =>
+        hit.relation === "assignable" &&
+        hit.accepted &&
+        hit.at.source === "Box<U>" &&
+        hit.at.target === "Box<V>" &&
+        hit.from.line === 5 &&
+        hit.from.source === "Box<U>" &&
+        hit.from.target === "Box<T>",
+    ),
+  );
+  assert.deepEqual(relation("relation-isolated.ts", 5), []);
+});
+
+void test("relation records reused failure during overload selection", () => {
+  const ordered = relation("relation-ordered.ts", 11);
+  assert.ok(
+    ordered.some(
+      (hit) =>
+        hit.relation === "subtype" &&
+        !hit.accepted &&
+        hit.at.source === "Pair<T, E>" &&
+        hit.from.source === "Pair<U, E>" &&
+        hit.from.line === 10,
+    ),
+  );
+  assert.deepEqual(relation("relation-order-isolated.ts", 10), []);
+});
+
+function relation(name: string, line: number) {
+  const env = { ...process.env };
+  delete env.TYPEWAKE_FILE;
+  const result = spawnSync(
+    typewake,
+    ["relation", `${name}:${String(line)}:1`, "--project", "relation-project.json", "--json"],
+    {
+      cwd: fixtures,
+      env,
+      encoding: "utf8",
+    },
+  );
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  const { hits, omitted } = JSON.parse(result.stdout) as {
+    hits: {
+      relation: string;
+      accepted: boolean;
+      at: { source: string; target: string };
+      from: { line: number; source: string; target: string };
+    }[];
+    omitted: number;
+  };
+  assert.equal(omitted, 0);
+  const patched = compile(typewake, ["--noEmit", name]);
+  const clean = compile(stock, ["--noEmit", name]);
+  assert.deepEqual(
+    [patched.status, patched.stdout, patched.stderr],
+    [clean.status, clean.stdout, clean.stderr],
+  );
+  return hits;
+}
