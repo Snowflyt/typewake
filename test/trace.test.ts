@@ -596,3 +596,71 @@ void test("keeps stock diagnostics for contextual call returns", () => {
   assert.equal(wakeResult.stdout, stockResult.stdout);
   assert.match(wakeResult.stdout, /call-context\.ts\(2,\d+\): error TS2322/);
 });
+
+void test("reports a failed overload candidate separately from diagnostics", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-overload-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const source = `interface Pair<A, B> {
+  readonly a: A
+  readonly b: B
+}
+export function check<T, U, E>(
+  left: Pair<T, E>,
+  right: Pair<U, E>,
+  pick: { (p: Pair<T | null, E>): 1; (p: unknown): 2 },
+) {
+  pick(right)
+  const result: 1 = pick(left)
+  return result
+}`;
+  for (const [label, fixture, line, result, enclosingCodes] of [
+    ["ordered", source, 11, "2", [2322]],
+    ["isolated", source.replace("  pick(right)\n", ""), 10, "1", []],
+    ["unannotated", source.replace("result: 1", "result"), 11, "2", []],
+  ] as const) {
+    const input = join(dir, label + ".ts");
+    writeFileSync(input, fixture + "\n");
+    const args = ["call", input + ":" + String(line) + ":21"];
+    const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const trace = JSON.parse(run.stdout) as {
+      returnType: string;
+      diagnostics: { code: number }[];
+      enclosingDiagnostics?: { code: number }[];
+      rejected: unknown[];
+      candidateMismatches?: {
+        argument: string;
+        actual: string;
+        expected: string;
+        relation: string;
+      }[];
+    };
+    assert.equal(trace.returnType, result);
+    assert.deepEqual(trace.diagnostics, []);
+    assert.deepEqual(trace.rejected, []);
+    assert.deepEqual(trace.enclosingDiagnostics?.map(({ code }) => code) ?? [], enclosingCodes);
+    if (label === "isolated") {
+      assert.equal(trace.candidateMismatches, undefined);
+    } else {
+      assert.equal(trace.candidateMismatches?.length, 1);
+      const mismatch = trace.candidateMismatches[0];
+      assert.ok(mismatch);
+      assert.equal(mismatch.argument, "left");
+      assert.equal(mismatch.actual, "Pair<T, E>");
+      assert.equal(mismatch.expected, "Pair<T | null, E>");
+      assert.equal(mismatch.relation, "subtype");
+      const display = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+      assert.equal(display.status, 0, display.stderr);
+      assert.match(display.stdout, /subtype candidate mismatch at argument 1/);
+    }
+    const compileArgs = ["--noEmit", input];
+    const stockRun = compile(stock, compileArgs);
+    const wakeRun = compile(typewake, compileArgs);
+    assert.equal(stockRun.status, enclosingCodes.length ? 1 : 0, stockRun.stdout);
+    assert.equal(wakeRun.status, stockRun.status);
+    assert.equal(wakeRun.stdout, stockRun.stdout);
+    assert.equal(wakeRun.stderr, stockRun.stderr);
+  }
+});
