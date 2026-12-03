@@ -28,7 +28,7 @@ var typewakeVersion = "dev"
 var typewakeCompilerVersion = "unknown"
 
 func printTypewakeHelp() {
-	fmt.Println("Typewake traces TypeScript type references and rejected call arguments.")
+	fmt.Println("typewake traces TypeScript type references and rejected call arguments.")
 	fmt.Println()
 	fmt.Println("Usage: typewake trace FILE:LINE:COLUMN [options]")
 	fmt.Println("       typewake call FILE:LINE:COLUMN [options]")
@@ -350,7 +350,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(u
 	if omitted > 0 {
 		fmt.Printf("  Trace limit reached: %d additional events omitted.\n", omitted)
 	}
-	fmt.Println("Typewake replay. Type 'help' for commands.")
+	fmt.Println("typewake replay. Type 'help' for commands.")
 
 	index := 0
 	show := func() {
@@ -412,7 +412,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(u
 			fmt.Println("find TYPE: jump to a later branch with this displayed type")
 			fmt.Println("origin [check|extends|result|INFER_NAME]: show earlier returns of the same checker type")
 			fmt.Println("goto STEP: jump to a step listed by origin")
-			fmt.Println("quit: leave Typewake")
+			fmt.Println("quit: leave typewake")
 			continue
 		case "why":
 			printTypewakeWhy(decisions[index], why, false)

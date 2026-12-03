@@ -1,6 +1,6 @@
-# Typewake
+# typewake
 
-Typewake traces TypeScript's conditional type evaluation at a source location. It uses the checker from TypeScript 7.0.2, including its actual branch decisions and `infer` slots. The `call` command explains call-site inference and rejected arguments.
+typewake traces TypeScript's conditional type evaluation at a source location. It uses the checker from TypeScript 7.0.2, including its actual branch decisions and `infer` slots. The `call` command explains call-site inference and rejected arguments.
 
 ## Try it
 
@@ -17,7 +17,7 @@ ParseInt<"42"> → 42
     N = 42
 ```
 
-Point at a type reference or one of its arguments. Typewake selects the innermost reference at that position. Lines and columns are 1-based; columns count UTF-16 code units. It uses the nearest `tsconfig.json` above the file, or strict mode if there is no config. Set `--project path/to/tsconfig.json` to choose a different project.
+Point at a type reference or one of its arguments. typewake selects the innermost reference at that position. Lines and columns are 1-based; columns count UTF-16 code units. It uses the nearest `tsconfig.json` above the file, or strict mode if there is no config. Set `--project path/to/tsconfig.json` to choose a different project.
 
 - `--match AliasA,AliasB:42` shows the named aliases and optional declaration lines.
 - `--find '[3]'` shows branches with that exact displayed type in an operand, result, or successful inference slot.
@@ -33,7 +33,7 @@ At the prompt, `why` shows the compiler diagnostic for a failed `extends` compar
 ./typewake call src/api.ts:42:18 --project tsconfig.json --json
 ```
 
-Point at the callee or an argument. Typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
+Point at the callee or an argument. typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
 
 - `contextualType` is the type expected at the call expression. `inferenceSource` is the input recorded when the checker used return-type context to infer a generic argument. They can differ.
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
@@ -51,7 +51,7 @@ Call JSON uses schema version 1. Checker errors inside the call are in `diagnost
 
 Stdout contains one JSON object on success. Schema version 1 includes `typewakeVersion`, `typescriptVersion`, the selected node's `file`, `line` and `column`, `source`, `result`, `events`, and `omitted`. `omitted` counts events beyond the capture limit. Event IDs `step`, `parent`, and `previous` link decisions, nested checks, and consecutive iterations of one conditional loop. `checkId`, `extendsId`, `inferIds`, and `resultId` identify checker types within a single run.
 
-The result `never` is a successful trace. Typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. The command traces the selected reference; it does not run a full project diagnostic pass.
+The result `never` is a successful trace. typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. The command traces the selected reference; it does not run a full project diagnostic pass.
 
 Only conditional checks that actually run during this evaluation appear in the trace. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
 
@@ -85,9 +85,9 @@ After building all six, run `npm run pack:npm`. It verifies the archive checksum
 
 ## License
 
-Typewake's original source code is subject to the [Mozilla Public License 2.0](LICENSE).
+typewake's original source code is subject to the [Mozilla Public License 2.0](LICENSE).
 The source for each release is available under its version tag in the
-[Typewake repository](https://github.com/Snowflyt/typewake).
+[typewake repository](https://github.com/Snowflyt/typewake).
 
 The bundled TypeScript compiler and Go code retain their upstream licenses;
 see [LICENSES](LICENSES/).

@@ -201,7 +201,7 @@ index 8d6816f..68b6409 100644
 +		printTypewakeHelp()
 +		return 0
 +	case "--version", "-v":
-+		fmt.Printf("Typewake %s (TypeScript %s)\n", typewakeVersion, typewakeCompilerVersion)
++		fmt.Printf("typewake %s (TypeScript %s)\n", typewakeVersion, typewakeCompilerVersion)
 +		return 0
 +	case "trace":
 +		return runTypewakeTrace(args[1:], false)

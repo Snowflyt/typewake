@@ -333,7 +333,7 @@ void test("does not classify a sibling returning the same type as nested", () =>
   assert.doesNotMatch(stdout, /inside this evaluation/);
 });
 
-void test("shows Typewake help and the pinned compiler version", () => {
+void test("shows typewake help and the pinned compiler version", () => {
   const help = spawnSync(typewake, [], { cwd: fixtures, encoding: "utf8" });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
@@ -342,7 +342,7 @@ void test("shows Typewake help and the pinned compiler version", () => {
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), "Typewake 0.1.0 (TypeScript 7.0.2)");
+  assert.equal(version.stdout.trim(), "typewake 0.1.0 (TypeScript 7.0.2)");
   const invalid = spawnSync(typewake, ["demo.ts"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(invalid.status, 2);
   assert.match(invalid.stderr, /unknown command demo\.ts/);
