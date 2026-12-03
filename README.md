@@ -43,6 +43,17 @@ Point at the callee or an argument. typewake checks the file in compiler order a
 
 Call JSON uses schema version 1. Checker errors inside the call are in `diagnostics`; errors at an enclosing expression or function can appear in `enclosingDiagnostics`. Both are before compiler directive filtering. Inspection exits 0 even if the compiler reports an error. Rejection details do not cover rest-argument, arity, or JSX checks.
 
+## Relation cache origin
+
+```sh
+./typewake relation src/api.ts:42:1
+./typewake relation src/api.ts:42:1 --json
+```
+
+Inspect the whole line. Each hit shows the types the checker compared, the accepted or rejected result it reused, and the earlier comparison in the same file that populated the cache entry. The column is validated like other source locations; it does not narrow the line filter.
+
+Only reuse between distinct type pairs is shown. An empty list means no such reuse was recorded on the selected line, within the single-file capture; it is not an independent assignability check. JSON uses schema version 1.
+
 ## Conditional trace JSON and exit status
 
 ```sh

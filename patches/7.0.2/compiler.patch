@@ -2,10 +2,11 @@ diff --git a/checker.go b/checker.go
 index b639d48..c4555ce 100644
 --- a/checker.go
 +++ b/checker.go
-@@ -578,6 +578,8 @@ type Host interface {
+@@ -578,6 +578,9 @@ type Host interface {
  var nextCheckerID atomic.Uint32
  
  type Checker struct {
++	typewakeRelation *typewakeRelationCapture
 +	typewakeCall                                *typewakeCallCapture
 +	typewake                                    *typewakeCapture
  	id                                          uint32
@@ -169,6 +170,88 @@ index b639d48..c4555ce 100644
  	return result
  }
  
+diff --git a/relater.go b/relater.go
+index e649e25..18ed76d 100644
+--- a/relater.go
++++ b/relater.go
+@@ -194,6 +194,9 @@ func (c *Checker) isTypeRelatedTo(source *Type, target *Type, relation *Relation
+ 		id, _ := getRelationKey(source, target, IntersectionStateNone, relation == c.identityRelation, false)
+ 		related := relation.get(id)
+ 		if related != RelationComparisonResultNone {
++			if c.typewakeRelation != nil {
++				c.typewakeRelationHit(relation, id, source, target, nil, related)
++			}
+ 			return related&RelationComparisonResultSucceeded != 0
+ 		}
+ 	}
+@@ -373,6 +376,9 @@ func (c *Checker) checkTypeRelatedToEx(
+ 		// Record this relation as having failed such that we don't attempt the overflowing operation again.
+ 		id, _ := getRelationKey(source, target, IntersectionStateNone, relation == c.identityRelation, false /*ignoreConstraints*/)
+ 		relation.set(id, RelationComparisonResultFailed|core.IfElse(r.relationCount <= 0, RelationComparisonResultComplexityOverflow, RelationComparisonResultStackDepthOverflow))
++		if capture := c.typewakeRelation; capture != nil {
++			capture.write(relation, id, typewakeComparison{})
++		}
+ 		if tr := c.tracer; tr != nil {
+ 			tr.Instant(tracing.PhaseCheckTypes, "checkTypeRelatedTo_DepthLimit", map[string]any{"sourceId": source.id, "targetId": target.id, "depth": len(r.sourceStack), "targetDepth": len(r.targetStack)})
+ 		}
+@@ -2545,6 +2551,7 @@ type ErrorChain struct {
+ }
+ 
+ type Relater struct {
++	typewakePending map[CacheHashKey]typewakeComparison
+ 	c              *Checker
+ 	relation       *Relation
+ 	errorNode      *ast.Node
+@@ -3070,6 +3077,9 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
+ 			// We are elaborating errors and the cached result is a failure not due to a comparison overflow,
+ 			// so we will do the comparison again to generate an error message.
+ 		} else {
++			if r.c.typewakeRelation != nil {
++				r.c.typewakeRelationHit(r.relation, id, source, target, r.errorNode, entry)
++			}
+ 			r.c.reliabilityFlags |= entry & (RelationComparisonResultReportsUnmeasurable | RelationComparisonResultReportsUnreliable)
+ 			if reportErrors && entry&RelationComparisonResultOverflow != 0 {
+ 				message := core.IfElse(entry&RelationComparisonResultComplexityOverflow != 0,
+@@ -3105,6 +3115,14 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
+ 		return TernaryFalse
+ 	}
+ 	maybeStart := len(r.maybeKeys)
++	if r.c.typewakeRelation != nil {
++		if node := r.c.typewakeRelationNode(r.errorNode); node != nil {
++			if r.typewakePending == nil {
++				r.typewakePending = make(map[CacheHashKey]typewakeComparison)
++			}
++			r.typewakePending[id] = typewakeComparison{source, target, node}
++		}
++	}
+ 	r.maybeKeys = append(r.maybeKeys, id)
+ 	r.maybeKeysSet.Add(id)
+ 	saveExpandingFlags := r.expandingFlags
+@@ -3160,6 +3178,9 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
+ 		// A false result goes straight into global cache (when something is false under
+ 		// assumptions it will also be false without assumptions)
+ 		r.relation.set(id, RelationComparisonResultFailed|propagatingVarianceFlags)
++		if capture := r.c.typewakeRelation; capture != nil {
++			capture.write(r.relation, id, typewakeComparison{source, target, r.c.typewakeRelationNode(r.errorNode)})
++		}
+ 		r.relationCount--
+ 		r.resetMaybeStack(maybeStart, propagatingVarianceFlags, false)
+ 	}
+@@ -3171,8 +3192,14 @@ func (r *Relater) resetMaybeStack(maybeStart int, propagatingVarianceFlags Relat
+ 		r.maybeKeysSet.Delete(r.maybeKeys[i])
+ 		if markAllAsSucceeded {
+ 			r.relation.set(r.maybeKeys[i], RelationComparisonResultSucceeded|propagatingVarianceFlags)
++			if capture := r.c.typewakeRelation; capture != nil {
++				capture.write(r.relation, r.maybeKeys[i], r.typewakePending[r.maybeKeys[i]])
++			}
+ 			r.relationCount--
+ 		}
++		if r.typewakePending != nil {
++			delete(r.typewakePending, r.maybeKeys[i])
++		}
+ 	}
+ 	r.maybeKeys = r.maybeKeys[:maybeStart]
+ }
 diff --git a/main.go b/main.go
 index 8d6816f..68b6409 100644
 --- a/main.go
@@ -181,7 +264,7 @@ index 8d6816f..68b6409 100644
  	"os"
  	"os/signal"
  	"syscall"
-@@ -17,13 +18,25 @@ func main() {
+@@ -17,13 +18,27 @@ func main() {
  func runMain() int {
  	core.ApplyDebugStackLimit()
  	args := os.Args[1:]
@@ -204,9 +287,11 @@ index 8d6816f..68b6409 100644
 +		fmt.Printf("typewake %s (TypeScript %s)\n", typewakeVersion, typewakeCompilerVersion)
 +		return 0
 +	case "trace":
-+		return runTypewakeTrace(args[1:], false)
++		return runTypewakeTrace(args[1:], "trace")
 +	case "call":
-+		return runTypewakeTrace(args[1:], true)
++		return runTypewakeTrace(args[1:], "call")
++	case "relation":
++		return runTypewakeTrace(args[1:], "relation")
 +	case "tsc":
 +		args = args[1:]
 +	default:
