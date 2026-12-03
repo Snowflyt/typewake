@@ -54,6 +54,16 @@ Inspect the whole line. Each hit shows the types the checker compared, the accep
 
 Only reuse between distinct type pairs is shown. An empty list means no such reuse was recorded on the selected line, within the single-file capture; it is not an independent assignability check. JSON uses schema version 1.
 
+## Control-flow narrowing
+
+```sh
+./typewake flow src/api.ts:42:18 --json
+```
+
+Point at the variable reference whose narrowing you want to inspect. Each step records the observed source location and type; a guard also gives the checked expression and branch in `kind`. For direct union assignments, typewake reports the declared, assigned and resulting types. If a direct conditional initializer was observed producing the assigned type, it also reports both arms and their joined result.
+
+JSON uses schema version 1. `diagnostics` contains checker diagnostics overlapping the reference, before directive filtering. Inspection exits 0 even if the checker reports an error. An empty `steps` array means no supported transition was observed at this reference, not that the checker skipped control flow.
+
 ## Conditional trace JSON and exit status
 
 ```sh

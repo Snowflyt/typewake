@@ -28,11 +28,13 @@ var typewakeVersion = "dev"
 var typewakeCompilerVersion = "unknown"
 
 func printTypewakeHelp() {
-	fmt.Println("typewake traces TypeScript type references and rejected call arguments.")
+	fmt.Println("typewake inspects TypeScript checker decisions.")
 	fmt.Println()
-	fmt.Println("Usage: typewake trace FILE:LINE:COLUMN [options]")
-	fmt.Println("       typewake call FILE:LINE:COLUMN [options]")
-	fmt.Println("       typewake relation FILE:LINE:COLUMN [options]")
+	fmt.Println("Usage: typewake COMMAND FILE:LINE:COLUMN [options]")
+	fmt.Println("  trace     conditional type evaluation at a type reference")
+	fmt.Println("  call      inference and rejected arguments at a call site")
+	fmt.Println("  relation  reused type comparisons across distinct pairs on a line")
+	fmt.Println("  flow      type narrowing at a variable reference")
 	fmt.Println("       typewake --version")
 	fmt.Println()
 	fmt.Println("Run a command with --help for its options.")
@@ -46,6 +48,9 @@ func runTypewakeTrace(args []string, command string) int {
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "Usage: typewake %s FILE:LINE:COLUMN [options]\n", command)
 		fmt.Fprintln(flags.Output(), "Line and column are 1-based; columns count UTF-16 code units.")
+		if command == "flow" {
+			fmt.Fprintln(flags.Output(), "Point at a variable use: in value.name, select value.")
+		}
 		flags.PrintDefaults()
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
@@ -129,6 +134,22 @@ func runTypewakeTrace(args []string, command string) int {
 		return printTypewakeRelations(c, file, l, outputJSON)
 	}
 	node := astnav.GetTouchingToken(file, position)
+	if command == "flow" {
+		if node == nil || !ast.IsIdentifier(node) || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+			return typewakeUsageError("no identifier at that position")
+		}
+		if node.Parent != nil && ast.IsPropertyAccessExpression(node.Parent) && node.Parent.Name() == node {
+			receiver := node.Parent.AsPropertyAccessExpression().Expression
+			if ast.IsIdentifier(receiver) {
+				receiverLine, receiverColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(receiver, file, false))
+				return typewakeUsageError(fmt.Sprintf("point at the receiver %q at %d:%d", receiver.Text(), receiverLine+1, receiverColumn+1))
+			}
+			return typewakeUsageError("flow expects a variable reference, not a property name")
+		}
+		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
+		defer release()
+		return printTypewakeFlow(c, file, node, outputJSON)
+	}
 	if command == "call" {
 		for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
 			node = node.Parent
@@ -742,6 +763,56 @@ func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, 
 	}
 	if omitted != 0 {
 		fmt.Printf("%d additional hits omitted\n", omitted)
+	}
+	return 0
+}
+
+func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
+	steps, omitted, diagnostics := c.TypewakeFlowAt(context.Background(), file, node)
+	start := scanner.GetTokenPosOfNode(node, file, false)
+	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
+	details := make([]typewakeDiagnostic, 0)
+	for _, diagnostic := range compiler.SortAndDeduplicateDiagnostics(diagnostics) {
+		if diagnostic.File() == file && diagnostic.Pos() < node.End() && diagnostic.End() >= start {
+			details = append(details, typewakeDiagnostics([]*ast.Diagnostic{diagnostic})...)
+		}
+	}
+	if outputJSON {
+		out := struct {
+			SchemaVersion int                        `json:"schemaVersion"`
+			File          string                     `json:"file"`
+			Line          int                        `json:"line"`
+			Column        int                        `json:"column"`
+			Reference     string                     `json:"reference"`
+			Steps         []checker.TypewakeFlowStep `json:"steps"`
+			Omitted       int                        `json:"omitted"`
+			Diagnostics   []typewakeDiagnostic       `json:"diagnostics"`
+		}{1, file.FileName(), line + 1, int(column) + 1, node.Text(), steps, omitted, details}
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+	if len(steps) == 0 {
+		fmt.Printf("No supported flow steps observed for %s at %d:%d.\n", node.Text(), line+1, int(column)+1)
+	}
+	for _, s := range steps {
+		fmt.Printf("%d:%d %s ", s.Line, s.Column, s.Kind)
+		switch s.Kind {
+		case "conditional":
+			fmt.Printf("(%s): true %s, false %s → %s\n", s.Condition, s.WhenTrue, s.WhenFalse, s.Result)
+		case "assignment":
+			fmt.Printf("declared %s, assigned %s → %s\n", s.Declared, s.Assigned, s.Result)
+		default:
+			fmt.Printf("(%s): %s → %s\n", s.Condition, s.Before, s.Result)
+		}
+	}
+	if omitted > 0 {
+		fmt.Printf("%d additional observations omitted\n", omitted)
+	}
+	for _, diagnostic := range details {
+		fmt.Printf("TS%d: %s\n", diagnostic.Code, diagnostic.Message)
 	}
 	return 0
 }
