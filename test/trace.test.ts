@@ -336,7 +336,8 @@ void test("does not classify a sibling returning the same type as nested", () =>
 void test("shows typewake help and the pinned compiler version", () => {
   const help = spawnSync(typewake, [], { cwd: fixtures, encoding: "utf8" });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
+  assert.match(help.stdout, /typewake COMMAND FILE:LINE:COLUMN/);
+  assert.match(help.stdout, /flow\s+type narrowing at a variable reference/);
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
@@ -729,3 +730,79 @@ function relation(name: string, line: number) {
   );
   return hits;
 }
+
+void test("flow reports the conditional result before the assignment and guard", () => {
+  function flow(location: string) {
+    const run = spawnSync(
+      typewake,
+      ["flow", location, "--project", "flow-project.json", "--json"],
+      {
+        cwd: fixtures,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout) as {
+      schemaVersion: number;
+      reference: string;
+      steps: {
+        kind: string;
+        line: number;
+        result: string;
+        whenFalse?: string;
+        declared?: string;
+      }[];
+      diagnostics: { code: number }[];
+      omitted: number;
+    };
+  }
+
+  const picked = flow("flow.ts:7:3");
+  assert.equal(picked.schemaVersion, 1);
+  assert.equal(picked.reference, "picked");
+  assert.deepEqual(
+    picked.steps.map((step) => [step.kind, step.line, step.result]),
+    [
+      ["conditional", 5, "Bare"],
+      ["assignment", 5, "Bare"],
+      ["condition-true", 6, 'Bare & Record<"flags", unknown>'],
+    ],
+  );
+  assert.equal(picked.steps[0].whenFalse, "Flagged");
+  assert.equal(picked.steps[1].declared, "Bare | Flagged");
+  assert.equal(picked.diagnostics[0].code, 18046);
+  assert.equal(picked.omitted, 0);
+
+  const property = spawnSync(typewake, ["flow", "flow.ts:7:10", "--project", "flow-project.json"], {
+    cwd: fixtures,
+    encoding: "utf8",
+  });
+  assert.equal(property.status, 2);
+  assert.match(property.stderr, /point at the receiver "picked" at 7:3/);
+
+  const direct = flow("flow.ts:12:3");
+  assert.equal(direct.steps.length, 1);
+  assert.equal(direct.steps[0].result, "Flagged");
+  assert.deepEqual(direct.diagnostics, []);
+
+  const distinct = flow("flow.ts:20:3");
+  assert.equal(distinct.steps[0].result, "Distinct | Flagged");
+  assert.equal(distinct.steps[2].result, "Flagged");
+  assert.deepEqual(distinct.diagnostics, []);
+
+  assert.equal(flow("flow-shadow.ts:4:5").steps[0].result, "string");
+  assert.equal(flow("flow-shadow.ts:6:5").steps[0].result, "number");
+  assert.deepEqual(
+    flow("flow-shadow.ts:11:5").steps.map((step) => step.result),
+    ["boolean"],
+  );
+});
+
+void test("flow instrumentation preserves stock diagnostics", () => {
+  const patched = compile(typewake, ["--noEmit", "flow.ts"]);
+  const plain = compile(stock, ["--noEmit", "flow.ts"]);
+  assert.notEqual(plain.status, 0);
+  assert.equal(patched.status, plain.status);
+  assert.equal(patched.stdout, plain.stdout);
+  assert.equal(patched.stderr, plain.stderr);
+});

@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "moduleDetection": "force",
+    "noEmit": true,
+    "strict": true
+  },
+  "files": ["flow.ts", "flow-shadow.ts"]
+}
