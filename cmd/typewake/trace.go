@@ -170,11 +170,13 @@ func runTypewakeTrace(args []string, command string) int {
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 	defer release()
-	result, events, omitted, resolved, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0)
-	if !resolved {
+	t, events, omitted, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0)
+	if t == nil {
 		fmt.Fprintln(os.Stderr, "typewake: checker could not resolve the selected type reference")
 		return 1
 	}
+	// Printing can resolve lazy members. Do it only after trace capture has ended.
+	result := c.TypeToString(t)
 	if whyID != 0 {
 		for _, event := range events {
 			if event.Step == whyID && (event.Kind == "true" || event.Kind == "false" || event.Kind == "deferred") {
@@ -195,12 +197,31 @@ func runTypewakeTrace(args []string, command string) int {
 			Column            int                     `json:"column"`
 			Source            string                  `json:"source"`
 			Result            string                  `json:"result"`
+			ResultShape       string                  `json:"resultShape,omitempty"`
+			ExpandedResult    string                  `json:"expandedResult,omitempty"`
 			Events            []checker.TypewakeEvent `json:"events"`
 			Omitted           int                     `json:"omitted"`
 		}{
 			SchemaVersion: 1, TypewakeVersion: typewakeVersion, TypeScriptVersion: typewakeCompilerVersion,
 			File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
 			Source: source, Result: result, Events: events, Omitted: omitted,
+		}
+		if t.Flags()&checker.TypeFlagsObject != 0 {
+			switch {
+			case t.IsTupleType():
+				out.ResultShape = "tuple"
+			case c.IsArrayType(t):
+				out.ResultShape = "array"
+			default:
+				out.ResultShape = "object"
+			}
+			if t.Alias() != nil {
+				flags := checker.TypeFormatFlagsAllowUniqueESSymbolType | checker.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope
+				expanded := c.TypeToStringEx(t, nil, flags, &checker.VerbosityContext{Level: 1, MaxTruncationLength: 160})
+				if expanded != result {
+					out.ExpandedResult = expanded
+				}
+			}
 		}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {

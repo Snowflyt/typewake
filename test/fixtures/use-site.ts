@@ -24,3 +24,8 @@ type AcceptsRequest<T> = T extends { request: { port: number; token: string } } 
 export type WrongPort = AcceptsRequest<{ request: { port: "443"; token: string } }>;
 export type MissingToken = AcceptsRequest<{ request: { port: number } }>;
 export type ValidRequest = AcceptsRequest<{ request: { port: number; token: string } }>;
+
+type KeepSlots<T> = { [K in keyof T]: boolean };
+type RemapSlots<T> = { [K in keyof T as K]: T[K] };
+export type Kept = KeepSlots<[first: number, second: string]>;
+export type Remapped = RemapSlots<[first: number, second: string]>;
