@@ -31,17 +31,25 @@ index b639d48..c4555ce 100644
  				// If the original signature has a generic rest type, instantiation may produce a
  				// signature with different arity and we need to perform another arity check.
  				if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9277,6 +9285,9 @@ func (c *Checker) isSignatureApplicable(node *ast.Node, args []*ast.Node, signat
+@@ -9277,6 +9285,17 @@ func (c *Checker) isSignatureApplicable(node *ast.Node, args []*ast.Node, signat
  			effectiveCheckArgumentNode := c.getEffectiveCheckNode(arg)
  			if !c.checkTypeRelatedToAndOptionallyElaborate(checkArgType, paramType, relation, core.IfElse(reportErrors, effectiveCheckArgumentNode, nil), effectiveCheckArgumentNode, headMessage, diagnosticOutput) {
  				c.maybeAddMissingAwaitInfo(arg, checkArgType, paramType, relation, reportErrors, diagnosticOutput)
-+				if capture := c.typewakeCall; capture != nil && capture.node == node && reportErrors {
-+					capture.reject(signature, effectiveCheckArgumentNode, i, checkArgType, paramType)
++				if capture := c.typewakeCall; capture != nil && capture.node == node {
++					phase := ""
++					if !reportErrors && relation == c.subtypeRelation {
++						phase = "subtype"
++					} else if !reportErrors && relation == c.assignableRelation {
++						phase = "assignable"
++					}
++					if reportErrors || phase != "" {
++						capture.reject(signature, effectiveCheckArgumentNode, i, checkArgType, paramType, phase)
++					}
 +				}
  				return false
  			}
  		}
-@@ -9406,6 +9417,9 @@ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args [
+@@ -9406,6 +9425,9 @@ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args [
  					} else {
  						inferenceSourceType = instantiatedType
  					}
@@ -51,7 +59,7 @@ index b639d48..c4555ce 100644
  					// Inferences made from return types have lower priority than all other inferences.
  					c.inferTypes(context.inferences, inferenceSourceType, inferenceTargetType, InferencePriorityReturnType, false)
  				}
-@@ -24209,12 +24223,21 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24209,12 +24231,21 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0

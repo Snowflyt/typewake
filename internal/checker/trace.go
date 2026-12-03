@@ -264,16 +264,18 @@ type TypewakeRejectedArgument struct {
 	Argument string                `json:"argument"`
 	Actual   string                `json:"actual"`
 	Expected string                `json:"expected"`
+	Relation string                `json:"relation,omitempty"`
 	Bindings []TypewakeCallBinding `json:"bindings,omitempty"`
 }
 
 type TypewakeCall struct {
-	ContextualType  string                     `json:"contextualType,omitempty"`
-	InferenceSource string                     `json:"inferenceSource,omitempty"`
-	ReturnType      string                     `json:"returnType"`
-	Bindings        []TypewakeCallBinding      `json:"bindings,omitempty"`
-	EnclosingReturn string                     `json:"enclosingReturn,omitempty"`
-	Rejected        []TypewakeRejectedArgument `json:"rejected"`
+	ContextualType      string                     `json:"contextualType,omitempty"`
+	InferenceSource     string                     `json:"inferenceSource,omitempty"`
+	ReturnType          string                     `json:"returnType"`
+	Bindings            []TypewakeCallBinding      `json:"bindings,omitempty"`
+	EnclosingReturn     string                     `json:"enclosingReturn,omitempty"`
+	CandidateMismatches []TypewakeRejectedArgument `json:"candidateMismatches,omitempty"`
+	Rejected            []TypewakeRejectedArgument `json:"rejected"`
 }
 
 type typewakeCallAttempt struct {
@@ -298,6 +300,7 @@ type typewakeRejectedArgument struct {
 	node             *ast.Node
 	index            int
 	actual, expected *Type
+	phase            string
 	bindings         []typewakeCallBinding
 }
 
@@ -320,9 +323,9 @@ func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inferen
 	capture.attempts[instance] = typewakeCallAttempt{bindings, capture.returnSources[inference]}
 }
 
-func (capture *typewakeCallCapture) reject(signature *Signature, node *ast.Node, index int, actual, expected *Type) {
+func (capture *typewakeCallCapture) reject(signature *Signature, node *ast.Node, index int, actual, expected *Type, phase string) {
 	capture.rejections = append(capture.rejections, typewakeRejectedArgument{
-		node: node, index: index, actual: actual, expected: expected, bindings: capture.attempts[signature].bindings,
+		node: node, index: index, actual: actual, expected: expected, phase: phase, bindings: capture.attempts[signature].bindings,
 	})
 }
 
@@ -367,12 +370,16 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 		line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(item.node, file, false))
 		rejected := TypewakeRejectedArgument{
 			Line: line + 1, Column: int(column) + 1, Index: item.index + 1, Argument: scanner.GetTextOfNode(item.node),
-			Actual: c.TypeToString(item.actual), Expected: c.TypeToString(item.expected),
+			Actual: c.TypeToString(item.actual), Expected: c.TypeToString(item.expected), Relation: item.phase,
 		}
 		for _, binding := range item.bindings {
 			rejected.Bindings = append(rejected.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
 		}
-		out.Rejected = append(out.Rejected, rejected)
+		if item.phase != "" {
+			out.CandidateMismatches = append(out.CandidateMismatches, rejected)
+		} else {
+			out.Rejected = append(out.Rejected, rejected)
+		}
 	}
 	return out, enclosing, diagnostics
 }

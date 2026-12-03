@@ -39,6 +39,8 @@ Point at the callee or an argument. Typewake checks the file in compiler order a
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
 - `rejected` keeps the actual and expected types and bindings from a failed positional-argument check. The rejected signature can differ from the resolved one.
 
+- `candidateMismatches` records failed positional-argument comparisons during signature selection. Each entry names the subtype or assignability pass. A later candidate can still succeed.
+
 Call JSON uses schema version 1. Checker errors inside the call are in `diagnostics`; errors at an enclosing expression or function can appear in `enclosingDiagnostics`. Both are before compiler directive filtering. Inspection exits 0 even if the compiler reports an error. Rejection details do not cover rest-argument, arity, or JSX checks.
 
 ## Conditional trace JSON and exit status

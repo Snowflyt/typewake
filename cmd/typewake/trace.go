@@ -691,6 +691,9 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	for _, diagnostic := range details {
 		fmt.Printf("  TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
 	}
+	for _, item := range call.CandidateMismatches {
+		fmt.Printf("  %s candidate mismatch at argument %d (%d:%d): %s → %s\n", item.Relation, item.Index, item.Line, item.Column, item.Actual, item.Expected)
+	}
 	for _, item := range call.Rejected {
 		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
 		for _, arg := range item.Bindings {
@@ -702,7 +705,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
 	}
-	if len(call.Rejected) == 0 {
+	if len(call.Rejected) == 0 && len(call.CandidateMismatches) == 0 {
 		fmt.Println("  No rejected argument recorded for this call.")
 	}
 	return 0
