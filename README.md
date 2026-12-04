@@ -45,14 +45,14 @@ Point at the callee or an argument. typewake checks the file in compiler order a
 
 Call JSON uses schema version 1. Checker errors inside the call are in `diagnostics`; errors at an enclosing expression or function can appear in `enclosingDiagnostics`. Both are before compiler directive filtering. Inspection exits 0 even if the compiler reports an error. Rejection details do not cover rest-argument, arity, or JSX checks.
 
-## Relation cache origin
+## Union comparisons and reused results
 
 ```sh
-./typewake relation src/api.ts:42:1
-./typewake relation src/api.ts:42:1 --json
+./typewake relation src/api.ts:42
+./typewake relation src/api.ts:42 --json
 ```
 
-Inspect assignability to unions and reused comparisons on the line. For a union, see which arms the checker tried, a nested rejection path and its compared types, and the arm used in the diagnostic. A recursive assumption is accepted by the checker. A cache hit shows its result and the earlier comparison in the same file that populated the entry. The column is validated like other source locations; it does not narrow the line filter.
+Inspect assignability to unions and reused comparisons on the line. For a union, see which arms the checker tried, a nested rejection path and its compared types, and the arm used in the diagnostic. A recursive assumption is accepted by the checker. A cache hit shows its result and the earlier comparison in the same file that populated the entry. A compiler location with a column also works; the query covers the whole line. When union comparisons are present, use `--json` to see the individual cache hits. A short member label, such as `kind: "a"`, is available when a literal property distinguishes the observed members.
 
 Only reuse between distinct type pairs is shown. An empty list means no such reuse was recorded on the selected line, within the single-file capture; it is not an independent assignability check. JSON uses schema version 1.
 
@@ -62,9 +62,11 @@ Only reuse between distinct type pairs is shown. An empty list means no such reu
 ./typewake flow src/api.ts:42:18 --json
 ```
 
-Point at the variable reference whose narrowing you want to inspect. Each step records the observed source location and type; a guard also gives the checked expression and branch in `kind`. For direct union assignments, typewake reports the declared, assigned and resulting types. If a direct conditional initializer was observed producing the assigned type, it also reports both arms and their joined result.
+Point at the variable being read. The result gives its type at that reference, or lists the different types if the checker visited the same read more than once. In JSON these are `type` and `typesObserved`. Each step records the observed source location and type; a guard also gives the checked expression and branch in `kind`. For direct union assignments, typewake reports the declared, assigned and resulting types. If a direct conditional initializer was observed producing the assigned type, it also reports both arms and their joined result.
 
 For an inferred `const` with a direct conditional or object-literal initializer, point at the variable's name in its declaration or at a later use. A conditional can show each arm's origin even when their types print the same, and `retainedArm` identifies the one input type the checker returned, when only one matches. This describes type reduction, not which branch JavaScript runs. An `inferred-initializer` step gives the declaration type if the initializer is an object literal or the conditional result does not already show that type.
+
+For an identifier that reaches a loop, `loop-computed` reports a fresh result and `loop-cache-read` reports reuse. When the original cache write was observed, typewake also shows which reference caused it and any matching provisional result observed while checking the first path into that loop. A loop step points to the loop header; `referenceLine` and `referenceColumn` point to the reference being checked at that step.
 
 JSON uses schema version 1. `diagnostics` contains checker diagnostics overlapping the reference, before directive filtering. Inspection exits 0 even if the checker reports an error. An empty `steps` array means no supported transition was observed at this reference, not that the checker skipped control flow.
 

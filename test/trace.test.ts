@@ -362,14 +362,15 @@ void test("does not classify a sibling returning the same type as nested", () =>
 void test("shows typewake help and the pinned compiler version", () => {
   const help = spawnSync(typewake, [], { cwd: fixtures, encoding: "utf8" });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /typewake COMMAND FILE:LINE:COLUMN/);
-  assert.match(help.stdout, /flow\s+type narrowing at a variable reference/);
-  assert.match(help.stdout, /trace FILE:LINE:COLUMN --check\s+explain TS2589/);
-  assert.match(help.stdout, /typewake tsc \[options\]\s+run the bundled TypeScript compiler/);
+  assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
+  assert.match(help.stdout, /flow FILE:LINE:COLUMN\s+Why does this variable have this type/);
+  assert.match(help.stdout, /relation FILE:LINE\s+Why didn.t this type match/);
+  assert.match(help.stdout, /typewake tsc \[options\]\s+Run the bundled TypeScript compiler/);
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
-  assert.match(traceHelp.stdout, /-check\s+check the project for TS2589/);
+  assert.match(traceHelp.stdout, /--check\s+Use the project check to explain TS2589/);
+  assert.match(traceHelp.stdout, /--why STEP.*printed step number/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
   assert.equal(version.stdout.trim(), "typewake 0.1.0 (TypeScript 7.0.2)");
@@ -444,6 +445,10 @@ void test("explains the checker diagnostic from a failed conditional comparison"
       (event) => event.alias === "AcceptsRequest" && event.kind === "false",
     );
     assert.ok(failed);
+    const display = traceAt(fragment);
+    assert.equal(display.status, 0, display.stderr);
+    assert.match(display.stdout, new RegExp(`#${failed.step} AcceptsRequest`));
+    assert.doesNotMatch(display.stdout, /Object#[0-9]/);
     const explanation = traceAt(fragment, "--why", String(failed.step), "--json");
     assert.equal(explanation.status, 0, explanation.stderr);
     assert.match(explanation.stdout, /"branch":"false"/);
@@ -778,7 +783,7 @@ function relation(name: string, line: number) {
   delete env.TYPEWAKE_FILE;
   const result = spawnSync(
     typewake,
-    ["relation", `${name}:${String(line)}:1`, "--project", "relation-project.json", "--json"],
+    ["relation", `${name}:${String(line)}`, "--project", "relation-project.json", "--json"],
     {
       cwd: fixtures,
       env,
@@ -1354,8 +1359,8 @@ const passed: Target = right;
 `,
   );
 
-  function unionAt(line: number) {
-    const run = spawnSync(typewake, ["relation", `${input}:${line}:7`, "--json"], {
+  function unionAt(line: number, withColumn = false) {
+    const run = spawnSync(typewake, ["relation", `${input}:${line}${withColumn ? ":7" : ""}`, "--json"], {
       cwd: dir,
       encoding: "utf8",
     });
@@ -1363,7 +1368,7 @@ const passed: Target = right;
     const { unions } = JSON.parse(run.stdout) as {
       unions?: {
         outcome: string;
-        arms: { type: string; outcome: string; rejection?: { path: string[]; source?: string; target?: string } }[];
+        arms: { type: string; label?: string; outcome: string; rejection?: { path: string[]; source?: string; target?: string } }[];
         diagnosticType?: string;
         diagnosticRule?: string;
       }[];
@@ -1374,6 +1379,8 @@ const passed: Target = right;
   }
 
   const failed = unionAt(6);
+  assert.deepEqual(unionAt(6, true), failed);
+  assert.deepEqual(failed.arms.map((arm) => arm.label), ['kind: "a"', 'kind: "b"']);
   assert.equal(failed.outcome, "rejected");
   assert.deepEqual(
     failed.arms.map(({ type, outcome }) => [type, outcome]),
@@ -1382,6 +1389,14 @@ const passed: Target = right;
   assert.deepEqual(failed.arms[1]?.rejection?.path, ["value"]);
   assert.equal(failed.diagnosticType, "B");
   assert.equal(failed.diagnosticRule, "discriminant");
+
+  const display = spawnSync(typewake, ["relation", `${input}:6`], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(display.status, 0, display.stderr);
+  assert.match(display.stdout, /kind: "b": rejected at value/);
+  assert.match(display.stdout, /Member shown in the compiler diagnostic: kind: "b"/);
 
   const passed = unionAt(7);
   assert.equal(passed.outcome, "accepted");
@@ -1434,4 +1449,86 @@ const good: A | B = right;
   assert.equal(stockRun.status, 1);
   assert.equal(wakeRun.status, stockRun.status);
   assert.equal(wakeRun.stdout, stockRun.stdout);
+});
+
+void test("flow follows a loop cache hit back to the earlier check", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-flow-loop-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, "tsconfig.json");
+
+  function flow(file: string, location: string) {
+    writeFileSync(
+      config,
+      JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true },
+        files: [join(fixtures, file)],
+      }),
+    );
+    const run = spawnSync(
+      typewake,
+      ["flow", file + ":" + location, "--project", config, "--json"],
+      {
+        cwd: fixtures,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+    const parsed = JSON.parse(run.stdout) as {
+      type?: string;
+      typesObserved?: string[];
+      steps: {
+        kind: string;
+        line: number;
+        column: number;
+        result: string;
+        referenceLine?: number;
+        referenceColumn?: number;
+      }[];
+    };
+    const expected = file.includes("self") ? "string" : "string | true";
+    if (location === "7:9") {
+      assert.equal(parsed.type, undefined);
+      assert.deepEqual(parsed.typesObserved, ["string", "string | true"]);
+    } else {
+      assert.equal(parsed.type, expected);
+    }
+    return parsed.steps
+      .filter((step) => step.kind.startsWith("loop-"))
+      .map(({ kind, line, column, result, referenceLine, referenceColumn }) => [
+        kind,
+        line,
+        column,
+        result,
+        referenceLine,
+        referenceColumn,
+      ]);
+  }
+
+  const original = "flow-loop-self.ts";
+  const control = "flow-loop-control.ts";
+  const normal = "flow-loop-normal.ts";
+  assert.deepEqual(flow(original, "11:25"), [
+    ["loop-provisional", 5, 3, "string", 7, 9],
+    ["loop-cache-write", 9, 5, "string", 7, 9],
+    ["loop-cache-read", 9, 5, "string", 11, 25],
+  ]);
+  flow(original, "7:9");
+  assert.deepEqual(flow(control, "11:25"), [
+    ["loop-computed", 5, 3, "string | true", 11, 25],
+    ["loop-computed", 9, 5, "string | true", 11, 25],
+  ]);
+  assert.deepEqual(flow(normal, "6:33"), [["loop-computed", 3, 1, "string | true", 6, 33]]);
+  assert.deepEqual(flow(normal, "7:33"), [
+    ["loop-cache-write", 3, 1, "string | true", 6, 33],
+    ["loop-cache-read", 3, 1, "string | true", 7, 33],
+  ]);
+
+  for (const [file, exit] of [[original, 0], [control, 1], [normal, 0]] as const) {
+    const patched = compile(typewake, ["--noEmit", file]);
+    const plain = compile(stock, ["--noEmit", file]);
+    assert.equal(patched.status, plain.status, file);
+    assert.equal(patched.status, exit, file);
+    assert.equal(patched.stdout, plain.stdout, file);
+    assert.equal(patched.stderr, plain.stderr, file);
+  }
 });
