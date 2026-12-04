@@ -213,7 +213,9 @@ func (c *Checker) TypewakeFlowAt(ctx context.Context, file *ast.SourceFile, refe
 		default:
 			s.Condition, s.Before = scanner.GetTextOfNode(raw.node), c.TypeToString(raw.first)
 		}
-		steps = append(steps, s)
+		if len(steps) == 0 || steps[len(steps)-1] != s {
+			steps = append(steps, s)
+		}
 	}
 	resolved := make([]string, 0, len(f.readTypes))
 	for _, t := range f.readTypes {
