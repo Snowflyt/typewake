@@ -461,8 +461,18 @@ func printTypewakeEvents(c *checker.Checker, events []checker.TypewakeEvent, ali
 		}
 	}
 
-	shown, hidden, deferred := 0, 0, 0
-	for _, event := range events {
+	type branch struct {
+		index    int
+		priority int
+	}
+	var branches []branch
+	type location struct {
+		file string
+		line int
+	}
+	seen := make(map[location]bool)
+	hidden, deferred := 0, 0
+	for i, event := range events {
 		if event.Kind == "result" || event.Kind == "tail" || event.Kind == "extra-true" {
 			continue
 		}
@@ -480,23 +490,51 @@ func printTypewakeEvents(c *checker.Checker, events []checker.TypewakeEvent, ali
 			hidden++
 			continue
 		}
-		if (find != "" && !typewakeStepHasValue(event, outcomes[event.Step], find)) || shown >= 24 {
+		if find != "" && !typewakeStepHasValue(event, outcomes[event.Step], find) {
 			hidden++
 			continue
 		}
-		shown++
-		indent := strings.Repeat("  ", min(depth, 8)+1)
+
+		priority := 1
+		if len(matching) == 0 {
+			at := location{event.File, event.Line}
+			if seen[at] {
+				priority = 2
+			}
+			seen[at] = true
+			if event.Kind == "true" {
+				for _, value := range event.Infer {
+					if find == "" || find == value {
+						priority = 0
+						break
+					}
+				}
+			}
+		}
+		branches = append(branches, branch{i, priority})
+	}
+
+	const maxShown = 24
+	if len(branches) > maxShown {
+		slices.SortStableFunc(branches, func(a, b branch) int { return a.priority - b.priority })
+		hidden += len(branches) - maxShown
+		branches = branches[:maxShown]
+		slices.SortFunc(branches, func(a, b branch) int { return a.index - b.index })
+	}
+	for _, branch := range branches {
+		event := events[branch.index]
+		indent := strings.Repeat("  ", min(depths[event.Step], 8)+1)
 		if len(matching) != 0 || find != "" {
 			indent = "  "
 		}
 		event.Check = c.TypewakeDisplayCheck(event)
 		printTypewakeStep(event, outcomes[event.Step], indent, true)
 	}
-	if shown == 0 && find != "" {
+	if len(branches) == 0 && find != "" {
 		fmt.Printf("  No recorded branch contains %s.\n", find)
 	} else if len(events) == 0 {
 		fmt.Println("  No conditional evaluation recorded for this reference.")
-	} else if shown == 0 || hidden > 0 {
+	} else if len(branches) == 0 || hidden > 0 {
 		fmt.Printf("  %d other branches, %d deferred checks; --json shows the trace.\n", hidden, deferred)
 	}
 	if omitted > 0 {
