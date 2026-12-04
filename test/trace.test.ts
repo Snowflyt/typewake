@@ -1657,3 +1657,34 @@ void test("keeps late inferred bindings visible after repeated conditional branc
     assert.match(stdout, /other branches/);
   }
 });
+
+void test("explains retained conditional inference candidates at signature positions", () => {
+  for (const [line, column, binding, position] of [
+    [6, 26, "never", "function return"],
+    [7, 26, "never", "function parameter"],
+    [8, 24, "never", "function return → function parameter"],
+    [9, 26, "string", "type predicate"],
+    [12, 24, '"return"', "function return"],
+  ] as const) {
+    const args = [
+      "trace",
+      `conditional-signature.ts:${line}:${column}`,
+      "--project",
+      "conditional-signature-project.json",
+    ];
+    const trace = spawnSync(typewake, [...args, "--json"], { cwd: fixtures, encoding: "utf8" });
+    assert.equal(trace.status, 0, trace.stderr);
+    const { events, result } = JSON.parse(trace.stdout) as { events: TraceEvent[]; result: string };
+    assert.equal(result, binding);
+    const step = events.find(({ infer, kind }) => kind === "true" && infer?.T === binding);
+    assert.ok(step);
+    const why = spawnSync(typewake, [...args, "--why", String(step.step), "--json"], {
+      cwd: fixtures,
+      encoding: "utf8",
+    });
+    assert.equal(why.status, 0, why.stderr);
+    assert.deepEqual(JSON.parse(why.stdout).inferCandidates, [
+      { parameter: "T", binding, type: binding, position },
+    ]);
+  }
+});

@@ -22,29 +22,67 @@ var typewakeFile = os.Getenv("TYPEWAKE_FILE")
 var typewakeSequence atomic.Uint64
 
 type TypewakeEvent struct {
-	Parent    uint64            `json:"parent,omitzero"`
-	Previous  uint64            `json:"previous,omitzero"`
-	AlsoTrue  bool              `json:"alsoTrue,omitzero"`
-	Alias     string            `json:"alias,omitempty"`
-	Pattern   string            `json:"pattern,omitempty"`
-	Step      uint64            `json:"step"`
-	Kind      string            `json:"kind"`
-	File      string            `json:"file,omitempty"`
-	Line      int               `json:"line,omitzero"`
-	Check     string            `json:"check,omitempty"`
-	Extends   string            `json:"extends,omitempty"`
-	Infer     map[string]string `json:"infer,omitempty"`
-	Result    string            `json:"result,omitempty"`
-	CheckID   uint64            `json:"checkId,omitzero"`
-	ExtendsID uint64            `json:"extendsId,omitzero"`
-	InferIDs  map[string]uint64 `json:"inferIds,omitzero"`
-	ResultID  uint64            `json:"resultId,omitzero"`
-	checkType *Type
+	Parent          uint64                   `json:"parent,omitzero"`
+	Previous        uint64                   `json:"previous,omitzero"`
+	AlsoTrue        bool                     `json:"alsoTrue,omitzero"`
+	Alias           string                   `json:"alias,omitempty"`
+	Pattern         string                   `json:"pattern,omitempty"`
+	Step            uint64                   `json:"step"`
+	Kind            string                   `json:"kind"`
+	File            string                   `json:"file,omitempty"`
+	Line            int                      `json:"line,omitzero"`
+	Check           string                   `json:"check,omitempty"`
+	Extends         string                   `json:"extends,omitempty"`
+	Infer           map[string]string        `json:"infer,omitempty"`
+	Result          string                   `json:"result,omitempty"`
+	CheckID         uint64                   `json:"checkId,omitzero"`
+	ExtendsID       uint64                   `json:"extendsId,omitzero"`
+	InferIDs        map[string]uint64        `json:"inferIds,omitzero"`
+	ResultID        uint64                   `json:"resultId,omitzero"`
+	InferCandidates []TypewakeInferCandidate `json:"inferCandidates,omitempty"`
+	checkType       *Type
 }
 
 type typewakeEvent struct {
 	TypewakeEvent
 	capture *typewakeCapture
+	origins typewakeOrigins
+}
+
+type TypewakeInferCandidate struct {
+	Parameter string `json:"parameter"`
+	Binding   string `json:"binding"`
+	Type      string `json:"type"`
+	Position  string `json:"position"`
+}
+
+type typewakeCandidateKey struct {
+	t             *Type
+	contravariant bool
+}
+
+type typewakeOrigins map[*InferenceInfo]map[typewakeCandidateKey]string
+
+func (origins typewakeOrigins) record(inference *InferenceInfo, t *Type, contravariant bool, position string) {
+	if origins == nil {
+		return
+	}
+	key := typewakeCandidateKey{t, contravariant}
+	if position == "" {
+		delete(origins[inference], key)
+		return
+	}
+	if origins[inference] == nil {
+		origins[inference] = make(map[typewakeCandidateKey]string)
+	}
+	origins[inference][key] = position
+}
+
+func typewakeNestedPosition(outer, inner string) string {
+	if outer == "" {
+		return inner
+	}
+	return outer + " → " + inner
 }
 
 type typewakeComparison struct {
@@ -53,11 +91,12 @@ type typewakeComparison struct {
 }
 
 type typewakeCapture struct {
-	failed  map[uint64]typewakeComparison
-	active  uint64
-	steps   uint64
-	events  []TypewakeEvent
-	omitted int
+	failed      map[uint64]typewakeComparison
+	explainStep uint64
+	active      uint64
+	steps       uint64
+	events      []TypewakeEvent
+	omitted     int
 }
 
 func (c *Checker) TypewakeTypeAtLocation(node *ast.Node) *Type {
@@ -68,8 +107,8 @@ func (c *Checker) TypewakeTypeAtLocation(node *ast.Node) *Type {
 	return t
 }
 
-func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, []TypewakeEvent, int, func(uint64) []*ast.Diagnostic) {
-	capture := &typewakeCapture{events: []TypewakeEvent{}}
+func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool, explainStep uint64) (*Type, []TypewakeEvent, int, func(uint64) []*ast.Diagnostic) {
+	capture := &typewakeCapture{events: []TypewakeEvent{}, explainStep: explainStep}
 	if explain {
 		capture.failed = make(map[uint64]typewakeComparison)
 	}
@@ -159,6 +198,11 @@ func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, prev
 	}
 }
 
+func (e typewakeEvent) explainsInference() bool {
+	return e.capture != nil && e.capture.failed != nil &&
+		(e.capture.explainStep == 0 || e.capture.explainStep == e.Step) && len(e.capture.events) < typewakeMaxEvents
+}
+
 func (e typewakeEvent) permissiveAssignable(c *Checker, source, target *Type, node *ast.Node) bool {
 	assignable := c.isTypeAssignableTo(source, target)
 	if !assignable && e.capture != nil && e.capture.failed != nil && len(e.capture.events) < typewakeMaxEvents {
@@ -189,6 +233,20 @@ func (e typewakeEvent) decision(kind string, check, extends *Type, ctx *Inferenc
 				}
 				name := ast.SymbolName(inference.typeParameter.symbol)
 				e.Infer[name] = typewakeType(inference.inferredType, 0)
+				if positions := e.origins[inference]; len(positions) != 0 {
+					candidates := inference.candidates
+					contra := len(candidates) == 0
+					if contra {
+						candidates = inference.contraCandidates
+					}
+					for _, candidate := range candidates {
+						if position := positions[typewakeCandidateKey{candidate, contra}]; position != "" {
+							e.InferCandidates = append(e.InferCandidates, TypewakeInferCandidate{
+								Parameter: name, Binding: e.Infer[name], Type: typewakeType(candidate, 0), Position: position,
+							})
+						}
+					}
+				}
 				if e.capture != nil {
 					if e.InferIDs == nil {
 						e.InferIDs = make(map[string]uint64)

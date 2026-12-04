@@ -83,7 +83,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "  --check         Use the project check to explain TS2589.")
 			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
 			fmt.Fprintln(out, "  --find TYPE     Show steps that display this exact type.")
-			fmt.Fprintln(out, "  --why STEP      Explain a comparison using its printed step number.")
+			fmt.Fprintln(out, "  --why STEP      Explain a comparison or inference by its printed step number.")
 			fmt.Fprintln(out, "  --interactive   Browse the trace at a prompt.")
 		}
 	}
@@ -243,7 +243,7 @@ func runTypewakeTrace(args []string, command string) int {
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 	defer release()
-	t, events, omitted, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0)
+	t, events, omitted, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0, whyID)
 	if t == nil {
 		fmt.Fprintln(os.Stderr, "typewake: checker could not resolve the selected type reference")
 		return 1
@@ -834,7 +834,7 @@ func typewakeDiagnostics(messages []*ast.Diagnostic) []typewakeDiagnostic {
 func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagnostic, outputJSON bool) int {
 	details := typewakeDiagnostics(why(event.Step))
 	note := ""
-	if len(details) == 0 {
+	if len(details) == 0 && (len(event.InferCandidates) == 0 || event.Kind != "true") {
 		note = "The checker has no failed comparison to explain at this step."
 		if event.Kind == "false" && !event.AlsoTrue {
 			note = "The checker rejected this comparison but did not provide a diagnostic."
@@ -842,17 +842,21 @@ func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagn
 	}
 	if outputJSON {
 		out := struct {
-			SchemaVersion int                  `json:"schemaVersion"`
-			Step          uint64               `json:"step"`
-			Branch        string               `json:"branch"`
-			AlsoTrue      bool                 `json:"alsoTrue,omitzero"`
-			Diagnostics   []typewakeDiagnostic `json:"diagnostics,omitempty"`
-			Note          string               `json:"note,omitempty"`
-		}{1, event.Step, event.Kind, event.AlsoTrue, details, note}
+			SchemaVersion   int                              `json:"schemaVersion"`
+			Step            uint64                           `json:"step"`
+			Branch          string                           `json:"branch"`
+			AlsoTrue        bool                             `json:"alsoTrue,omitzero"`
+			Diagnostics     []typewakeDiagnostic             `json:"diagnostics,omitempty"`
+			Note            string                           `json:"note,omitempty"`
+			InferCandidates []checker.TypewakeInferCandidate `json:"inferCandidates,omitempty"`
+		}{1, event.Step, event.Kind, event.AlsoTrue, details, note, event.InferCandidates}
 		if err := json.MarshalEncode(jsontext.NewEncoder(os.Stdout, jsontext.AllowInvalidUTF8(true)), out); err != nil {
 			return typewakeUsageError(err.Error())
 		}
 		return 0
+	}
+	for _, candidate := range event.InferCandidates {
+		fmt.Printf("  %s = %s; candidate %s from %s\n", candidate.Parameter, candidate.Binding, candidate.Type, candidate.Position)
 	}
 	if note != "" {
 		fmt.Println(note)

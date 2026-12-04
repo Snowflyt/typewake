@@ -73,6 +73,15 @@ diff --git a/checker.go b/checker.go
  			c.checkTypeAssignableToAndOptionallyElaborate(initializerType, t, node, initializer, nil /*headMessage*/, nil)
  			blockScopeKind := c.getCombinedNodeFlagsCached(node) & ast.NodeFlagsBlockScoped
  			if blockScopeKind == ast.NodeFlagsAwaitUsing {
+@@ -7625,7 +7633,7 @@
+ 		if core.Some(inferences, hasInferenceCandidates) {
+ 			// We have inference candidates, indicating that one or more type parameters are referenced
+ 			// in the parameter types of the contextual signature. Now also infer from the return type.
+-			c.applyToReturnTypes(instantiatedSignature, contextualSignature, func(source *Type, target *Type) {
++			c.applyToReturnTypes(instantiatedSignature, contextualSignature, func(source *Type, target *Type, _ bool) {
+ 				c.inferTypes(inferences, source, target, InferencePriorityNone, false)
+ 			})
+ 			// If the type parameters for which we produced candidates do not have any inferences yet,
 @@ -9039,6 +9047,9 @@
  				inferredTypeParameters = inferenceContext.inferredTypeParameters
  			}
@@ -146,6 +155,15 @@ diff --git a/checker.go b/checker.go
  }
  
  func (c *Checker) checkTruthinessExpression(node *ast.Node, checkMode CheckMode) *Type {
+@@ -19393,7 +19430,7 @@
+ 		c.inferTypes(context.inferences, source, target, InferencePriorityNone, false)
+ 	})
+ 	if inferenceContext == nil {
+-		c.applyToReturnTypes(contextualSignature, signature, func(source *Type, target *Type) {
++		c.applyToReturnTypes(contextualSignature, signature, func(source *Type, target *Type, _ bool) {
+ 			c.inferTypes(context.inferences, source, target, InferencePriorityReturnType, false)
+ 		})
+ 	}
 @@ -19908,6 +19945,9 @@
  		return sig.resolvedReturnType
  	}
@@ -206,7 +224,19 @@ diff --git a/checker.go b/checker.go
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24282,7 +24333,7 @@
+@@ -24258,7 +24309,10 @@
+ 				// We don't want inferences from constraints as they may cause us to eagerly resolve the
+ 				// conditional type instead of deferring resolution. Also, we always want strict function
+ 				// types rules (i.e. proper contravariance) for inferences.
+-				c.inferTypes(context.inferences, checkType, extendsType, InferencePriorityNoConstraints|InferencePriorityAlwaysStrict, false)
++				if wake.explainsInference() {
++					wake.origins = make(typewakeOrigins)
++				}
++				c.inferTypesWithOrigins(context.inferences, checkType, extendsType, InferencePriorityNoConstraints|InferencePriorityAlwaysStrict, false, wake.origins)
+ 			}
+ 			// It's possible for 'infer T' type parameters to be given uninstantiated constraints when the
+ 			// those type parameters are used in type references (see getInferredTypeParameterConstraint). For
+@@ -24282,7 +24336,7 @@
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -215,7 +245,7 @@ diff --git a/checker.go b/checker.go
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24342,19 @@
+@@ -24291,15 +24345,19 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -235,7 +265,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24364,7 @@
+@@ -24309,6 +24367,7 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -243,7 +273,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  				}
-@@ -24321,6 +24377,7 @@
+@@ -24321,6 +24380,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -251,7 +281,7 @@ diff --git a/checker.go b/checker.go
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24387,7 @@
+@@ -24330,6 +24390,7 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -259,7 +289,7 @@ diff --git a/checker.go b/checker.go
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24395,7 @@
+@@ -24337,6 +24398,7 @@
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -267,7 +297,7 @@ diff --git a/checker.go b/checker.go
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24405,9 @@
+@@ -24346,8 +24408,9 @@
  		break
  	}
  	if extraTypes != nil {
@@ -411,17 +441,50 @@ diff --git a/flow.go b/flow.go
 diff --git a/inference.go b/inference.go
 --- a/inference.go
 +++ b/inference.go
-@@ -17,6 +17,7 @@ type InferenceState struct {
+@@ -17,6 +17,9 @@
  	inferences        []*InferenceInfo
  	originalSource    *Type
  	originalTarget    *Type
 +	typewakeUnionArm  *Type
++	typewakeOrigins   typewakeOrigins
++	typewakePosition  string
  	priority          InferencePriority
  	inferencePriority InferencePriority
  	contravariant     bool
-@@ -221,6 +222,9 @@ func (c *Checker) inferFromTypes(n *InferenceState, source *Type, target *Type)
+@@ -52,7 +55,12 @@
+ }
+ 
+ func (c *Checker) inferTypes(inferences []*InferenceInfo, originalSource *Type, originalTarget *Type, priority InferencePriority, contravariant bool) {
++	c.inferTypesWithOrigins(inferences, originalSource, originalTarget, priority, contravariant, nil)
++}
++
++func (c *Checker) inferTypesWithOrigins(inferences []*InferenceInfo, originalSource *Type, originalTarget *Type, priority InferencePriority, contravariant bool, origins typewakeOrigins) {
+ 	n := c.getInferenceState()
++	n.typewakeOrigins = origins
+ 	n.inferences = inferences
+ 	n.originalSource = originalSource
+ 	n.originalTarget = originalTarget
+@@ -190,6 +198,7 @@
+ 					inference.candidates = nil
+ 					inference.candidateDepths = nil
+ 					inference.contraCandidates = nil
++					delete(n.typewakeOrigins, inference)
+ 					inference.topLevel = true
+ 					inference.priority = n.priority
+ 				}
+@@ -199,6 +208,7 @@
+ 					if n.contravariant && !n.bivariant {
+ 						if !slices.Contains(inference.contraCandidates, candidate) {
+ 							inference.contraCandidates = append(inference.contraCandidates, candidate)
++							n.typewakeOrigins.record(inference, candidate, true, n.typewakePosition)
+ 							clearCachedInferences(n.inferences)
+ 						}
+ 					} else {
+@@ -220,7 +230,11 @@
+ 							// Insert candidate at end or immediately before first candidate with lower depth.
  							// This ensures candidates with the highest depth are stored first.
  							inference.candidates = slices.Insert(inference.candidates, index, candidate)
++							n.typewakeOrigins.record(inference, candidate, false, n.typewakePosition)
  							inference.candidateDepths = slices.Insert(inference.candidateDepths, index, n.depth)
 +							if capture := c.typewakeCall; capture != nil && capture.inferenceScope != nil && slices.Contains(capture.inferenceScope.inferences, inference) {
 +								capture.recordCovariantArm(inference, candidate, n.typewakeUnionArm)
@@ -429,7 +492,7 @@ diff --git a/inference.go b/inference.go
  							clearCachedInferences(n.inferences)
  						}
  					}
-@@ -435,7 +439,12 @@ func (c *Checker) inferToMultipleTypes(n *InferenceState, source *Type, targets
+@@ -435,7 +449,12 @@
  				for i := range sources {
  					saveInferencePriority := n.inferencePriority
  					n.inferencePriority = InferencePriorityMaxValue
@@ -442,7 +505,60 @@ diff --git a/inference.go b/inference.go
  					if n.inferencePriority == n.priority {
  						matched[i] = true
  					}
-@@ -1418,12 +1427,24 @@ func (c *Checker) getCovariantInference(inference *InferenceInfo, signature *Sig
+@@ -825,10 +844,28 @@
+ 		}
+ 		// Once we descend into a bivariant signature we remain bivariant for all nested inferences
+ 		n.bivariant = n.bivariant || kind == ast.KindMethodDeclaration || kind == ast.KindMethodSignature || kind == ast.KindConstructor
+-		c.applyToParameterTypes(source, target, func(s, t *Type) { c.inferFromContravariantTypesIfStrictFunctionTypes(n, s, t) })
++		c.applyToParameterTypes(source, target, func(s, t *Type) {
++			previous := n.typewakePosition
++			if n.typewakeOrigins != nil {
++				n.typewakePosition = typewakeNestedPosition(previous, "function parameter")
++			}
++			c.inferFromContravariantTypesIfStrictFunctionTypes(n, s, t)
++			n.typewakePosition = previous
++		})
+ 		n.bivariant = saveBivariant
+ 	}
+-	c.applyToReturnTypes(source, target, func(s, t *Type) { c.inferFromTypes(n, s, t) })
++	c.applyToReturnTypes(source, target, func(s, t *Type, predicate bool) {
++		previous := n.typewakePosition
++		if n.typewakeOrigins != nil {
++			part := "function return"
++			if predicate {
++				part = "type predicate"
++			}
++			n.typewakePosition = typewakeNestedPosition(previous, part)
++		}
++		c.inferFromTypes(n, s, t)
++		n.typewakePosition = previous
++	})
+ }
+ 
+ func (c *Checker) applyToParameterTypes(source *Signature, target *Signature, callback func(s *Type, t *Type)) {
+@@ -859,18 +896,18 @@
+ 	}
+ }
+ 
+-func (c *Checker) applyToReturnTypes(source *Signature, target *Signature, callback func(s *Type, t *Type)) {
++func (c *Checker) applyToReturnTypes(source *Signature, target *Signature, callback func(s *Type, t *Type, predicate bool)) {
+ 	targetTypePredicate := c.getTypePredicateOfSignature(target)
+ 	if targetTypePredicate != nil {
+ 		sourceTypePredicate := c.getTypePredicateOfSignature(source)
+ 		if sourceTypePredicate != nil && c.typePredicateKindsMatch(sourceTypePredicate, targetTypePredicate) && sourceTypePredicate.t != nil && targetTypePredicate.t != nil {
+-			callback(sourceTypePredicate.t, targetTypePredicate.t)
++			callback(sourceTypePredicate.t, targetTypePredicate.t, true)
+ 			return
+ 		}
+ 	}
+ 	targetReturnType := c.getReturnTypeOfSignature(target)
+ 	if c.couldContainTypeVariables(targetReturnType) {
+-		callback(c.getReturnTypeOfSignature(source), targetReturnType)
++		callback(c.getReturnTypeOfSignature(source), targetReturnType, false)
+ 	}
+ }
+ 
+@@ -1418,12 +1455,24 @@
  	// If all inferences were made from a position that implies a combined result, infer a union type.
  	// Otherwise, infer a common supertype.
  	var unwidenedType *Type
@@ -469,7 +585,7 @@ diff --git a/inference.go b/inference.go
  }
  
  func (c *Checker) getContravariantInference(inference *InferenceInfo) *Type {
-@@ -1493,9 +1514,9 @@ func getInferenceInfoForType(n *InferenceState, t *Type) *InferenceInfo {
+@@ -1493,9 +1542,9 @@
  	return nil
  }
  
@@ -481,7 +597,7 @@ diff --git a/inference.go b/inference.go
  	}
  	// Remove nullable types from each of the candidates.
  	primaryTypes := types
-@@ -1508,27 +1529,28 @@ func (c *Checker) getCommonSupertype(types []*Type) *Type {
+@@ -1508,27 +1557,28 @@
  	// of those literal types. Otherwise, return the leftmost type for which no type to the
  	// right is a supertype.
  	var supertype *Type
