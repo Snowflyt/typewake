@@ -1638,3 +1638,22 @@ void test("call accepts the TS7023 diagnostic location and follows the recorded 
   assert.equal(control.status, 2);
   assert.match(control.stderr, /no recursive return cycle.*point inside the call/);
 });
+
+void test("keeps late inferred bindings visible after repeated conditional branches", () => {
+  const args = [
+    "trace",
+    "long-conditional-trace.ts:4:24",
+    "--project",
+    "long-conditional-project.json",
+  ];
+  for (const options of [[], ["--find", "never"]]) {
+    const { status, stdout, stderr } = spawnSync(typewake, [...args, ...options], {
+      cwd: fixtures,
+      encoding: "utf8",
+    });
+    assert.equal(status, 0, stderr);
+    assert.match(stdout, /#\d+ InferElement[^\n]+\n +Element = never/);
+    assert.equal([...stdout.matchAll(/#\d+ /g)].length, 24);
+    assert.match(stdout, /other branches/);
+  }
+});
