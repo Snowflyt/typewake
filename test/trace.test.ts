@@ -540,6 +540,20 @@ void test("records the argument and inferred binding from the rejected attempt",
     },
   );
 
+  const display = spawnSync(
+    typewake,
+    ["call", "call.ts:15:23", "--project", "call-project.json"],
+    { cwd: fixtures, encoding: "utf8" },
+  );
+  if (display.error) throw display.error;
+  assert.equal(display.status, 0, display.stderr);
+  assert.match(
+    display.stdout,
+    /^request\("x", data\)\n  rejected argument 2 at 15:23: data\n    actual: +\{ value: number; \}\n    expected: undefined\n/,
+  );
+  assert.match(display.stdout, /T = string \(from the expected return type\)/);
+  assert.match(display.stdout, /return type after error: Promise<string>/);
+
   const explicit = inspect(19, 11);
   assert.deepEqual(explicit.rejected, []);
   assert.deepEqual(explicit.diagnostics, []);

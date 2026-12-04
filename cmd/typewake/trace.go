@@ -949,6 +949,20 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	} else {
 		fmt.Println(source)
 	}
+	type mismatch struct {
+		line, column, index int
+		actual, expected    string
+	}
+	shown := make(map[mismatch]bool)
+	for _, item := range call.Rejected {
+		shown[mismatch{item.Line, item.Column, item.Index, item.Actual, item.Expected}] = true
+		fmt.Printf("  rejected argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
+		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
+		for _, arg := range item.Bindings {
+			printTypewakeCallBinding("    ", arg)
+		}
+	}
+
 	if call.ContextualType != "" {
 		label := "contextual type"
 		if call.ContextualType == call.InferenceSource {
@@ -998,19 +1012,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	if initializer != nil {
 		fmt.Printf("  callee gets its type from %s:%d:%d: %s\n", inputFileName, initializer.Line, initializer.Column, initializer.Source)
 	}
-	type mismatch struct {
-		line, column, index int
-		actual, expected    string
-	}
-	shown := make(map[mismatch]bool)
-	for _, item := range call.Rejected {
-		shown[mismatch{item.Line, item.Column, item.Index, item.Actual, item.Expected}] = true
-		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
-		for _, arg := range item.Bindings {
-			printTypewakeCallBinding("    ", arg)
-		}
-		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
-	}
+
 	for _, item := range call.CandidateMismatches {
 		key := mismatch{item.Line, item.Column, item.Index, item.Actual, item.Expected}
 		if shown[key] {
