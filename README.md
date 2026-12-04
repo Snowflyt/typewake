@@ -33,12 +33,12 @@ Use `typewake trace FILE:LINE:COLUMN --why STEP` with a printed step number (or 
 ./typewake call src/api.ts:42:18 --project tsconfig.json --json
 ```
 
-Point at the callee or an argument. For TS7023, use the function-name location printed by the compiler; typewake follows the recorded recursive call and prints its location. typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
+Point at the callee or an argument. When a call fails and the callee is a local inferred `const` initialized by another call, the output points to that initializer. For TS7023, use the function-name location printed by the compiler; typewake follows the recorded recursive call and prints its location. typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
 
 - `contextualType` is the type expected at the call expression. `inferenceSource` is the input recorded when the checker used return-type context to infer a generic argument. They can differ.
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
 - For a recursive call evaluated while narrowing a returned local variable, `returnCycle` shows the read, the assignment that triggered the call, and the local’s declared type.
-- A binding's `covariantCandidates` and `contravariantCandidates` are the inference inputs the checker retained at that attempt’s priority. For `join(0, 1)`, the candidates can be `0` and `1` while the binding is `0 | 1`. These lists do not identify which union arm supplied a type. Each shows up to eight entries; `omittedCandidates` counts the rest.
+- A binding's `covariantCandidates` and `contravariantCandidates` are the inference inputs the checker retained at that attempt’s priority. For `join(0, 1)`, the candidates can be `0` and `1` while the binding is `0 | 1`. When the checker retained candidates from different union arms, `covariantOrigins` can show the arms and match depths. Each candidate list shows up to eight entries; `omittedCandidates` counts the rest.
 - `covariantMerge` records the rule and result of merging several retained covariant candidates, before any final constraint handling. In a subtype scan a later candidate replaces the current type only when it is a supertype of it. For example, this can explain why the earlier of two incomparable candidates survives.
 - `rejected` keeps the actual and expected types and bindings from a failed positional-argument check. The rejected signature can differ from the resolved one.
 

@@ -150,6 +150,7 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 
 	sys := newSystem()
+	inputFileName := fileName
 	fileName = tspath.GetNormalizedAbsolutePath(fileName, sys.GetCurrentDirectory())
 	cache := &tsc.ExtendedConfigCache{}
 	config, err := typewakeConfig(sys, cache, fileName, project)
@@ -210,7 +211,7 @@ func runTypewakeTrace(args []string, command string) int {
 		}
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
-		return printTypewakeCall(c, file, node, outputJSON)
+		return printTypewakeCall(c, file, node, inputFileName, outputJSON)
 	}
 	ref := ast.FindAncestorKind(node, ast.KindTypeReference)
 	if ref != nil && (position < scanner.GetTokenPosOfNode(ref, file, false) || position >= ref.End()) {
@@ -873,7 +874,7 @@ func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 	}
 }
 
-func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
+func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, inputFileName string, outputJSON bool) int {
 	call, target, enclosing, diagnostics := c.TypewakeCheckCall(context.Background(), node)
 	if target == nil {
 		return typewakeUsageError("no recursive return cycle through an assignment was recorded here; point inside the call to inspect it")
@@ -911,6 +912,19 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 	}
 
+	type calleeInitializer struct {
+		Line   int    `json:"line"`
+		Column int    `json:"column"`
+		Source string `json:"source"`
+	}
+	var initializer *calleeInitializer
+	if len(details) != 0 {
+		if init := c.TypewakeCalleeInitializer(node); init != nil {
+			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(init, file, false))
+			initializer = &calleeInitializer{line + 1, int(col) + 1, scanner.GetTextOfNode(init)}
+		}
+	}
+
 	if outputJSON {
 		out := struct {
 			SchemaVersion int    `json:"schemaVersion"`
@@ -919,9 +933,10 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			Column        int    `json:"column"`
 			Source        string `json:"source"`
 			checker.TypewakeCall
+			CalleeInitializer    *calleeInitializer   `json:"calleeInitializer,omitempty"`
 			Diagnostics          []typewakeDiagnostic `json:"diagnostics"`
 			EnclosingDiagnostics []typewakeDiagnostic `json:"enclosingDiagnostics,omitempty"`
-		}{1, file.FileName(), line + 1, int(col) + 1, source, call, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...), typewakeDiagnostics(enclosingDetails)}
+		}{1, file.FileName(), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...), typewakeDiagnostics(enclosingDetails)}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
@@ -960,6 +975,9 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	}
 	for _, diagnostic := range details {
 		fmt.Printf("  TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
+	}
+	if initializer != nil {
+		fmt.Printf("  callee gets its type from %s:%d:%d: %s\n", inputFileName, initializer.Line, initializer.Column, initializer.Source)
 	}
 	for _, item := range call.CandidateMismatches {
 		fmt.Printf("  %s candidate mismatch at argument %d (%d:%d): %s → %s\n", item.Relation, item.Index, item.Line, item.Column, item.Actual, item.Expected)
