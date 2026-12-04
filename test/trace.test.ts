@@ -1766,3 +1766,78 @@ pick({ left: 1, right: 1 })
     ["subtype", "subtype", "assignable", "assignable"],
   );
 });
+
+void test("reports which overload passed when return types are identical", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-overload-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "select.ts");
+  writeFileSync(
+    input,
+    `declare function choose(x: { other: number }): number
+declare function choose(x: { key: string }): number
+declare const weak: { key: any }
+choose({ other: 42 })
+choose({ key: "x" })
+choose(weak)
+choose({})
+`,
+  );
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { strict: true }, files: ["select.ts"] }),
+  );
+  for (const [site, declaration, relation, signature] of [
+    [4, 1, "subtype", "(x: { other: number; }): number"],
+    [5, 2, "subtype", "(x: { key: string; }): number"],
+    [6, 2, "assignable", "(x: { key: string; }): number"],
+  ] as const) {
+    const args = ["call", `select.ts:${site}:8`];
+    const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const trace = JSON.parse(run.stdout) as {
+      returnType: string;
+      selectedOverload: {
+        line: number;
+        column: number;
+        signature: string;
+        relation: string;
+      };
+    };
+    assert.equal(trace.returnType, "number");
+    assert.equal(trace.selectedOverload.line, declaration);
+    assert.equal(trace.selectedOverload.column, 1);
+    assert.equal(trace.selectedOverload.signature, signature);
+    assert.equal(trace.selectedOverload.relation, relation);
+
+    const display = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+    assert.equal(display.status, 0, display.stderr);
+    const check = relation === "assignable" ? "assignability" : relation;
+    assert.ok(
+      display.stdout.includes(
+        `selected overload (${check} check): ${signature} at select.ts:${declaration}:1`,
+      ),
+      display.stdout,
+    );
+  }
+  const rejected = spawnSync(typewake, ["call", "select.ts:7:8", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(rejected.status, 0, rejected.stderr);
+  const trace = JSON.parse(rejected.stdout) as {
+    selectedOverload?: unknown;
+    diagnostics: { code: number }[];
+  };
+  assert.deepEqual(trace.diagnostics.map(({ code }) => code), [2769]);
+  assert.equal(trace.selectedOverload, undefined);
+
+  const compileArgs = ["--noEmit", input];
+  const stockRun = compile(stock, compileArgs);
+  const wakeRun = compile(typewake, compileArgs);
+  assert.equal(stockRun.status, 1, stockRun.stdout);
+  assert.equal(wakeRun.status, stockRun.status);
+  assert.equal(wakeRun.stdout, stockRun.stdout);
+  assert.equal(wakeRun.stderr, stockRun.stderr);
+});

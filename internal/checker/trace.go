@@ -387,7 +387,16 @@ type TypewakeReturnCycle struct {
 	AssignmentColumn int    `json:"assignmentColumn"`
 }
 
+type TypewakeOverload struct {
+	Signature string `json:"signature"`
+	Relation  string `json:"relation"`
+	File      string `json:"file,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Column    int    `json:"column,omitempty"`
+}
+
 type TypewakeCall struct {
+	SelectedOverload    *TypewakeOverload          `json:"selectedOverload,omitempty"`
 	ReturnCycle         *TypewakeReturnCycle       `json:"returnCycle,omitempty"`
 	ContextualType      string                     `json:"contextualType,omitempty"`
 	InferenceSource     string                     `json:"inferenceSource,omitempty"`
@@ -414,6 +423,8 @@ type typewakeReturnRead struct {
 }
 
 type typewakeCallCapture struct {
+	selectedOverload           *Signature
+	overloadRelation           *Relation
 	enclosing                  *ast.Node
 	readingReturn, returnCycle *typewakeReturnRead
 	inferenceScope             *InferenceContext
@@ -588,6 +599,20 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, node *ast.Node) (Typewa
 	out := TypewakeCall{Rejected: make([]TypewakeRejectedArgument, 0, len(capture.rejections))}
 	selected := c.getResolvedSignature(call, nil, CheckModeNormal)
 	out.ReturnType = c.TypeToString(c.getReturnTypeOfSignature(selected))
+	if selected != nil && selected == capture.selectedOverload {
+		relation := "subtype"
+		if capture.overloadRelation == c.assignableRelation {
+			relation = "assignable"
+		}
+		overload := &TypewakeOverload{Signature: c.signatureToString(selected), Relation: relation}
+		if declaration := selected.Declaration(); declaration != nil {
+			if source := ast.GetSourceFileOfNode(declaration); source != nil {
+				line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(source, scanner.GetTokenPosOfNode(declaration, source, false))
+				overload.File, overload.Line, overload.Column = source.FileName(), line+1, int(column)+1
+			}
+		}
+		out.SelectedOverload = overload
+	}
 	if contextual := c.getContextualType(call, ContextFlagsNone); contextual != nil {
 		out.ContextualType = c.TypeToString(contextual)
 	}
