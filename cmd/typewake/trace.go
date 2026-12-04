@@ -966,7 +966,11 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("  return inference cycle: reading %s at %d:%d follows the assignment at %d:%d to narrow %s. This call asks for the same function's return type before it is known.\n",
 			cycle.Variable, cycle.ReadLine, cycle.ReadColumn, cycle.AssignmentLine, cycle.AssignmentColumn, cycle.DeclaredType)
 	}
-	fmt.Printf("  call returns: %s\n", call.ReturnType)
+	if len(call.Rejected) == 0 {
+		fmt.Printf("  call returns: %s\n", call.ReturnType)
+	} else {
+		fmt.Printf("  return type after error: %s\n", call.ReturnType)
+	}
 	if call.EnclosingReturn != "" {
 		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)
 	}
@@ -979,15 +983,30 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	if initializer != nil {
 		fmt.Printf("  callee gets its type from %s:%d:%d: %s\n", inputFileName, initializer.Line, initializer.Column, initializer.Source)
 	}
-	for _, item := range call.CandidateMismatches {
-		fmt.Printf("  %s candidate mismatch at argument %d (%d:%d): %s → %s\n", item.Relation, item.Index, item.Line, item.Column, item.Actual, item.Expected)
+	type mismatch struct {
+		line, column, index int
+		actual, expected    string
 	}
+	shown := make(map[mismatch]bool)
 	for _, item := range call.Rejected {
+		shown[mismatch{item.Line, item.Column, item.Index, item.Actual, item.Expected}] = true
 		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
 		for _, arg := range item.Bindings {
 			printTypewakeCallBinding("    ", arg)
 		}
 		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
+	}
+	for _, item := range call.CandidateMismatches {
+		key := mismatch{item.Line, item.Column, item.Index, item.Actual, item.Expected}
+		if shown[key] {
+			continue
+		}
+		shown[key] = true
+		if len(call.Rejected) == 0 {
+			fmt.Printf("  Earlier %s check rejected argument %d (%d:%d): %s → %s\n", item.Relation, item.Index, item.Line, item.Column, item.Actual, item.Expected)
+		} else {
+			fmt.Printf("  Another overload check rejected argument %d (%d:%d): %s → %s\n", item.Index, item.Line, item.Column, item.Actual, item.Expected)
+		}
 	}
 	return 0
 }

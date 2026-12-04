@@ -735,7 +735,7 @@ export function check<T, U, E>(
       assert.equal(mismatch.relation, "subtype");
       const display = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
       assert.equal(display.status, 0, display.stderr);
-      assert.match(display.stdout, /subtype candidate mismatch at argument 1/);
+      assert.match(display.stdout, /Earlier subtype check rejected argument 1/);
     }
     const compileArgs = ["--noEmit", input];
     const stockRun = compile(stock, compileArgs);
@@ -1725,4 +1725,44 @@ use(42);
   const plain = spawnSync(typewake, ["call", "example.ts:5:5"], { cwd: dir, encoding: "utf8" });
   assert.equal(plain.status, 0, plain.stderr);
   assert.match(plain.stdout, /callee gets its type from example\.ts:2:14: make\(42\)/);
+});
+
+void test("shows distinct overload failures once in text and keeps every attempt in JSON", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-overload-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "example.ts");
+  writeFileSync(
+    input,
+    `declare function pick(x: { left: 1; right?: never }): "left"
+declare function pick(x: { right: 1; left?: never }): "right"
+pick({ left: 1, right: 1 })
+`,
+  );
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { strict: true }, files: ["example.ts"] }),
+  );
+  const args = ["call", "example.ts:3:6"];
+  const display = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+  assert.equal(display.status, 0, display.stderr);
+  assert.match(display.stdout, /TS2769/);
+  assert.match(display.stdout, /return type after error: never/);
+  assert.match(display.stdout, /expected: \{ right: 1; left\?: undefined; \}/);
+  assert.match(
+    display.stdout,
+    /Another overload check rejected argument 1 .* → \{ left: 1; right\?: undefined; \}/,
+  );
+  assert.equal(display.stdout.match(/overload check rejected/g)?.length, 1);
+
+  const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const trace = JSON.parse(run.stdout) as {
+    candidateMismatches: { relation: string }[];
+  };
+  assert.deepEqual(
+    trace.candidateMismatches.map(({ relation }) => relation),
+    ["subtype", "subtype", "assignable", "assignable"],
+  );
 });
