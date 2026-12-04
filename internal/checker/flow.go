@@ -25,6 +25,8 @@ type TypewakeFlowStep struct {
 	RetainedArm       string `json:"retainedArm,omitempty"`
 	InitializerOrigin string `json:"initializerOrigin,omitempty"`
 	Before            string `json:"before,omitempty"`
+	ReferenceLine     int    `json:"referenceLine,omitzero"`
+	ReferenceColumn   int    `json:"referenceColumn,omitzero"`
 	Result            string `json:"result"`
 }
 
@@ -32,15 +34,24 @@ type typewakeFlowStep struct {
 	kind                  string
 	node                  *ast.Node
 	first, second, result *Type
+	reference             *ast.Node
+}
+
+type typewakeLoopValue struct {
+	step        typewakeFlowStep
+	provisional typewakeFlowStep
 }
 
 type typewakeFlowCapture struct {
-	reference    *ast.Node
-	file         *ast.SourceFile
-	initializers map[*ast.Node]typewakeFlowStep
-	inferred     map[*ast.Node]typewakeFlowStep
-	steps        []typewakeFlowStep
-	omitted      int
+	readTypes     []*Type
+	loopValues    map[FlowLoopKey]typewakeLoopValue
+	loopReentries map[CacheHashKey]*typewakeFlowStep
+	reference     *ast.Node
+	file          *ast.SourceFile
+	initializers  map[*ast.Node]typewakeFlowStep
+	inferred      map[*ast.Node]typewakeFlowStep
+	steps         []typewakeFlowStep
+	omitted       int
 }
 
 func (f *typewakeFlowCapture) conditional(node *ast.Node, whenTrue, whenFalse, result *Type) {
@@ -48,7 +59,7 @@ func (f *typewakeFlowCapture) conditional(node *ast.Node, whenTrue, whenFalse, r
 	if decl == nil || !ast.IsVariableDeclaration(decl) || decl.Initializer() != node || !ast.IsIdentifier(decl.Name()) || decl.Name().Text() != f.reference.Text() || ast.GetSourceFileOfNode(node) != f.file {
 		return
 	}
-	s := typewakeFlowStep{"conditional", node, whenTrue, whenFalse, result}
+	s := typewakeFlowStep{"conditional", node, whenTrue, whenFalse, result, nil}
 	old, ok := f.initializers[node]
 	if !ok || old == s {
 		f.initializers[node] = s
@@ -66,7 +77,7 @@ func (f *typewakeFlowCapture) infer(decl *ast.Node, initializerType, result *Typ
 	}
 	init := decl.Initializer()
 	if ast.IsConditionalExpression(init) || ast.IsObjectLiteralExpression(init) {
-		f.inferred[decl] = typewakeFlowStep{"inferred-initializer", init, initializerType, nil, result}
+		f.inferred[decl] = typewakeFlowStep{"inferred-initializer", init, initializerType, nil, result, nil}
 	}
 }
 
@@ -97,7 +108,32 @@ func (f *typewakeFlowCapture) assignment(node *ast.Node, declared, assigned, res
 			f.add(s)
 		}
 	}
-	f.add(typewakeFlowStep{"assignment", node, declared, assigned, result})
+	f.add(typewakeFlowStep{"assignment", node, declared, assigned, result, nil})
+}
+
+func (f *typewakeFlowCapture) read(reference *ast.Node, result *Type) {
+	if reference != f.reference {
+		return
+	}
+	if len(f.readTypes) < maxTypewakeFlowSteps && !slices.Contains(f.readTypes, result) {
+		f.readTypes = append(f.readTypes, result)
+	}
+}
+
+func (f *typewakeFlowCapture) watchesLoop(reference *ast.Node) bool {
+	return ast.IsIdentifier(f.reference) && ast.IsIdentifier(reference) &&
+		reference.Text() == f.reference.Text() && ast.GetSourceFileOfNode(reference) == f.file
+}
+
+func (f *typewakeFlowCapture) loopCacheRead(key FlowLoopKey, reference *ast.Node, value *Type) {
+	if reference != f.reference {
+		return
+	}
+	if origin, ok := f.loopValues[key]; ok && origin.step.result == value {
+		f.add(origin.provisional)
+		f.add(origin.step)
+	}
+	f.add(typewakeFlowStep{kind: "loop-cache-read", node: key.flowNode.Node, result: value, reference: reference})
 }
 
 func (f *typewakeFlowCapture) add(s typewakeFlowStep) {
@@ -111,11 +147,13 @@ func (f *typewakeFlowCapture) add(s typewakeFlowStep) {
 	f.steps = append(f.steps, s)
 }
 
-func (c *Checker) TypewakeFlowAt(ctx context.Context, file *ast.SourceFile, reference *ast.Node) ([]TypewakeFlowStep, int, []*ast.Diagnostic) {
+func (c *Checker) TypewakeFlowAt(ctx context.Context, file *ast.SourceFile, reference *ast.Node) ([]string, []TypewakeFlowStep, int, []*ast.Diagnostic) {
 	f := &typewakeFlowCapture{
 		reference: reference, file: file,
-		initializers: make(map[*ast.Node]typewakeFlowStep),
-		inferred:     make(map[*ast.Node]typewakeFlowStep),
+		initializers:  make(map[*ast.Node]typewakeFlowStep),
+		inferred:      make(map[*ast.Node]typewakeFlowStep),
+		loopValues:    make(map[FlowLoopKey]typewakeLoopValue),
+		loopReentries: make(map[CacheHashKey]*typewakeFlowStep),
 	}
 	var diagnostics []*ast.Diagnostic
 	func() {
@@ -146,7 +184,12 @@ func (c *Checker) TypewakeFlowAt(ctx context.Context, file *ast.SourceFile, refe
 	for _, raw := range f.steps {
 		line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(raw.node, file, false))
 		s := TypewakeFlowStep{Kind: raw.kind, Line: line + 1, Column: int(column) + 1, Result: c.TypeToString(raw.result)}
+		if raw.reference != nil {
+			line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(raw.reference, file, false))
+			s.ReferenceLine, s.ReferenceColumn = line+1, int(column)+1
+		}
 		switch s.Kind {
+		case "loop-provisional", "loop-cache-write", "loop-cache-read", "loop-computed":
 		case "conditional":
 			cond := raw.node.AsConditionalExpression()
 			s.Condition = scanner.GetTextOfNode(cond.Condition)
@@ -172,5 +215,12 @@ func (c *Checker) TypewakeFlowAt(ctx context.Context, file *ast.SourceFile, refe
 		}
 		steps = append(steps, s)
 	}
-	return steps, f.omitted, diagnostics
+	resolved := make([]string, 0, len(f.readTypes))
+	for _, t := range f.readTypes {
+		text := c.TypeToString(t)
+		if !slices.Contains(resolved, text) {
+			resolved = append(resolved, text)
+		}
+	}
+	return resolved, steps, f.omitted, diagnostics
 }

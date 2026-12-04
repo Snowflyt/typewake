@@ -29,18 +29,19 @@ var typewakeVersion = "dev"
 var typewakeCompilerVersion = "unknown"
 
 func printTypewakeHelp() {
-	fmt.Println("typewake inspects TypeScript checker decisions.")
-	fmt.Println()
-	fmt.Println("Usage: typewake COMMAND FILE:LINE:COLUMN [options]")
-	fmt.Println("  trace     conditional type evaluation at a type reference")
-	fmt.Println("    trace FILE:LINE:COLUMN --check  explain TS2589 limits in the project check")
-	fmt.Println("  call      inference and rejected arguments at a call site")
-	fmt.Println("  relation  union comparisons and reused type comparisons on a line")
-	fmt.Println("  flow      type narrowing at a variable reference")
-	fmt.Println("       typewake tsc [options]  run the bundled TypeScript compiler")
-	fmt.Println("       typewake --version")
-	fmt.Println()
-	fmt.Println("Run a command with --help for its options.")
+	fmt.Print(`typewake explains TypeScript checker decisions at a source location.
+
+Usage:
+  typewake flow FILE:LINE:COLUMN       Why does this variable have this type?
+  typewake call FILE:LINE:COLUMN       What did this call infer, return, or reject?
+  typewake relation FILE:LINE         Why didn't this type match a union member?
+  typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
+  typewake tsc [options]              Run the bundled TypeScript compiler
+  typewake --version
+
+For example: typewake call src/index.ts:42:18
+Add --json for structured output. Run a command with --help for details.
+`)
 }
 
 func runTypewakeTrace(args []string, command string) int {
@@ -48,13 +49,42 @@ func runTypewakeTrace(args []string, command string) int {
 	var whyID uint64
 	var outputJSON, interactive, check bool
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	locationSpec := "FILE:LINE:COLUMN"
+	if command == "relation" {
+		locationSpec = "FILE:LINE"
+	}
 	flags.Usage = func() {
-		fmt.Fprintf(flags.Output(), "Usage: typewake %s FILE:LINE:COLUMN [options]\n", command)
-		fmt.Fprintln(flags.Output(), "Line and column are 1-based; columns count UTF-16 code units.")
-		if command == "flow" {
-			fmt.Fprintln(flags.Output(), "Point at a variable's declaration name or a use. In value.name, select value.")
+		out := flags.Output()
+		fmt.Fprintf(out, "Usage: typewake %s %s [options]\n\n", command, locationSpec)
+		switch command {
+		case "flow":
+			fmt.Fprintln(out, "Point at the variable being read. In value.name select value; in value = value select the right side.")
+			fmt.Fprintln(out, "Loop steps follow the checker’s order, showing both the loop header and the read that used its type.")
+			fmt.Fprintln(out, "Example: typewake flow src/index.ts:42:18")
+		case "call":
+			fmt.Fprintln(out, "Point anywhere inside the call, including an argument or the function name.")
+			fmt.Fprintln(out, "Shows inferred types and what the call returns, even if the error is outside it.")
+			fmt.Fprintln(out, "Example: typewake call src/index.ts:42:18")
+		case "relation":
+			fmt.Fprintln(out, "Use the line of the failing assignment or argument. Shows tested union members and reused comparisons.")
+			fmt.Fprintln(out, "A diagnostic location with a column also works; the check still covers the whole line.")
+			fmt.Fprintln(out, "Example: typewake relation src/index.ts:42")
+		case "trace":
+			fmt.Fprintln(out, "Point at a type reference. For TS2589, use its reported location and add --check.")
+			fmt.Fprintln(out, "Example: typewake trace src/index.ts:42:18")
 		}
-		flags.PrintDefaults()
+		if command != "relation" {
+			fmt.Fprintln(out, "Line and column start at 1; columns count UTF-16 code units.")
+		}
+		fmt.Fprintln(out, "\n  --project PATH  Use this tsconfig.json or project directory (default: nearest tsconfig.json).")
+		fmt.Fprintln(out, "  --json          Print structured output.")
+		if command == "trace" {
+			fmt.Fprintln(out, "  --check         Use the project check to explain TS2589.")
+			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
+			fmt.Fprintln(out, "  --find TYPE     Show steps that display this exact type.")
+			fmt.Fprintln(out, "  --why STEP      Explain a comparison using its printed step number.")
+			fmt.Fprintln(out, "  --interactive   Browse the trace at a prompt.")
+		}
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
@@ -88,7 +118,7 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 	if flags.NArg() != 1 {
 		flags.Usage()
-		return typewakeUsageError("expected one FILE:LINE:COLUMN")
+		return typewakeUsageError("expected one " + locationSpec)
 	}
 	modes := 0
 	for _, selected := range []bool{aliases != "", find != "", outputJSON && whyID == 0, interactive, whyID != 0} {
@@ -104,12 +134,18 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 
 	// Split from the right so a Windows drive letter stays part of the path.
-	location, colText, ok := strings.CutLast(flags.Arg(0), ":")
-	fileName, lineText, found := strings.CutLast(location, ":")
+	location, last, ok := strings.CutLast(flags.Arg(0), ":")
+	fileName, lineText, colText := location, last, "1"
+	beforeColumn, middle, found := strings.CutLast(location, ":")
+	_, middleErr := strconv.ParseUint(middle, 10, 31)
+	if command != "relation" || found && middleErr == nil {
+		fileName, lineText, colText = beforeColumn, middle, last
+		ok = ok && found
+	}
 	line, lineErr := strconv.ParseUint(lineText, 10, 31)
 	col, colErr := strconv.ParseUint(colText, 10, 31)
-	if !ok || !found || fileName == "" || lineErr != nil || colErr != nil || line == 0 || col == 0 {
-		return typewakeUsageError("expected FILE:LINE:COLUMN with positive line and column")
+	if !ok || fileName == "" || lineErr != nil || colErr != nil || line == 0 || col == 0 {
+		return typewakeUsageError("expected " + locationSpec + " with positive numbers")
 	}
 
 	sys := newSystem()
@@ -131,15 +167,15 @@ func runTypewakeTrace(args []string, command string) int {
 	if l >= len(file.ECMALineMap()) {
 		return typewakeUsageError("line is outside the file")
 	}
-	position := scanner.ComputePositionOfLineAndUTF16Character(file.ECMALineMap(), l, core.UTF16Offset(col-1), file.Text(), true)
-	actualLine, actualColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, position)
-	if actualLine != l || actualColumn != core.UTF16Offset(col-1) {
-		return typewakeUsageError("column is outside the line or splits a UTF-16 surrogate pair")
-	}
 	if command == "relation" {
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
 		return printTypewakeRelations(c, file, l, outputJSON)
+	}
+	position := scanner.ComputePositionOfLineAndUTF16Character(file.ECMALineMap(), l, core.UTF16Offset(col-1), file.Text(), true)
+	actualLine, actualColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, position)
+	if actualLine != l || actualColumn != core.UTF16Offset(col-1) {
+		return typewakeUsageError("column is outside the line or splits a UTF-16 surrogate pair")
 	}
 	node := astnav.GetTouchingToken(file, position)
 	if command == "flow" {
@@ -163,7 +199,7 @@ func runTypewakeTrace(args []string, command string) int {
 			node = node.Parent
 		}
 		if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
-			return typewakeUsageError("no call at that position")
+			return typewakeUsageError("no call at that position; point at the function name or an argument")
 		}
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
@@ -264,7 +300,7 @@ func runTypewakeTrace(args []string, command string) int {
 	if interactive {
 		return replayTypewakeTrace(events, omitted, why)
 	}
-	printTypewakeEvents(events, aliases, find, omitted)
+	printTypewakeEvents(c, events, aliases, find, omitted)
 	return 0
 }
 
@@ -402,7 +438,7 @@ func typewakeConfig(sys *osSys, cache *tsc.ExtendedConfigCache, fileName, projec
 	return config, nil
 }
 
-func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, omitted int) {
+func printTypewakeEvents(c *checker.Checker, events []checker.TypewakeEvent, aliases, find string, omitted int) {
 	var matching []string
 	for _, alias := range strings.Split(aliases, ",") {
 		if name := strings.TrimSpace(alias); name != "" {
@@ -446,7 +482,8 @@ func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, o
 		if len(matching) != 0 || find != "" {
 			indent = "  "
 		}
-		printTypewakeStep(event, outcomes[event.Step], indent)
+		event.Check = c.TypewakeDisplayCheck(event)
+		printTypewakeStep(event, outcomes[event.Step], indent, true)
 	}
 	if shown == 0 && find != "" {
 		fmt.Printf("  No recorded branch contains %s.\n", find)
@@ -460,7 +497,7 @@ func printTypewakeEvents(events []checker.TypewakeEvent, aliases, find string, o
 	}
 }
 
-func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string) {
+func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string, numbered bool) {
 	branch := event.Kind
 	if event.AlsoTrue && event.Kind == "false" {
 		branch = "true + false"
@@ -475,7 +512,11 @@ func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string) {
 	if event.Extends != "" && !strings.Contains(event.Extends, "#") && !strings.Contains(extends, "infer ") {
 		extends = event.Extends
 	}
-	fmt.Printf("%s%s (%s:%d): %s extends %s → %s\n", indent, name, tspath.GetBaseFileName(event.File), event.Line, event.Check, extends, branch)
+	prefix := indent
+	if numbered {
+		prefix += fmt.Sprintf("#%d ", event.Step)
+	}
+	fmt.Printf("%s%s (%s:%d): %s extends %s → %s\n", prefix, name, tspath.GetBaseFileName(event.File), event.Line, event.Check, extends, branch)
 	if event.Kind == "true" && len(event.Infer) != 0 {
 		bindings := make([]string, 0, len(event.Infer))
 		for key, value := range event.Infer {
@@ -523,7 +564,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(u
 	show := func() {
 		event := decisions[index]
 		fmt.Printf("[%d/%d] ", index+1, len(decisions))
-		printTypewakeStep(event, outcomes[event.Step], "")
+		printTypewakeStep(event, outcomes[event.Step], "", false)
 	}
 	show()
 	in := bufio.NewScanner(os.Stdin)
@@ -868,16 +909,17 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
 	}
-	if len(call.Rejected) == 0 && len(call.CandidateMismatches) == 0 {
-		fmt.Println("  No rejected argument recorded for this call.")
-	}
 	return 0
 }
 
 func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 	fmt.Printf("%s%s = %s", indent, b.Name, b.Type)
 	if b.Origin != "" {
-		fmt.Printf(" (%s)", b.Origin)
+		origin := b.Origin
+		if origin == "contextual-return" {
+			origin = "from the expected return type"
+		}
+		fmt.Printf(" (%s)", origin)
 	}
 	fmt.Println()
 
@@ -933,21 +975,38 @@ func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, 
 	}
 	for _, union := range unions {
 		fmt.Printf("%d:%d assignability %s: %s → %s\n", union.At.Line, union.At.Column, union.Outcome, union.At.Source, union.At.Target)
+		reported := union.DiagnosticType
 		for _, arm := range union.Arms {
-			fmt.Printf("  %s: %s (%s)\n", arm.Outcome, arm.Type, arm.Phase)
-			if witness := arm.Rejection; witness != nil {
-				fmt.Printf("    observed rejection: %s\n", strings.Join(witness.Path, "."))
-				if witness.Source != "" {
-					fmt.Printf("      %s → %s\n", witness.Source, witness.Target)
+			name := arm.Type
+			if arm.Label != "" {
+				name = arm.Label
+				if arm.Type == union.DiagnosticType {
+					reported = name
 				}
+			}
+			outcome := arm.Outcome
+			if outcome == "recursive-assumption" {
+				outcome = "accepted provisionally during recursion"
+			}
+			if witness := arm.Rejection; witness != nil {
+				fmt.Printf("  %s: %s at %s\n", name, outcome, strings.Join(witness.Path, "."))
+				if witness.Source != "" && (union.SourceLabel == "" || union.SourceLabel == arm.Label) {
+					fmt.Printf("    compared %s → %s\n", witness.Source, witness.Target)
+				}
+			} else {
+				fmt.Printf("  %s: %s\n", name, outcome)
 			}
 		}
 		if union.OmittedArms != 0 {
 			fmt.Printf("  %d more arm comparisons omitted\n", union.OmittedArms)
 		}
 		if union.DiagnosticType != "" {
-			fmt.Printf("  reported arm (%s): %s\n", union.DiagnosticRule, union.DiagnosticType)
+			fmt.Printf("  Member shown in the compiler diagnostic: %s\n", reported)
 		}
+	}
+	if len(unions) != 0 && len(hits)+omitted != 0 {
+		fmt.Printf("Also reused %d earlier comparisons; see --json for details.\n", len(hits)+omitted)
+		return 0
 	}
 	for _, hit := range hits {
 		outcome := "rejected"
@@ -964,7 +1023,11 @@ func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, 
 }
 
 func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
-	steps, omitted, diagnostics := c.TypewakeFlowAt(context.Background(), file, node)
+	resolved, steps, omitted, diagnostics := c.TypewakeFlowAt(context.Background(), file, node)
+	var resolvedType string
+	if len(resolved) == 1 {
+		resolvedType, resolved = resolved[0], nil
+	}
 	start := scanner.GetTokenPosOfNode(node, file, false)
 	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
 	details := make([]typewakeDiagnostic, 0)
@@ -980,20 +1043,41 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			Line          int                        `json:"line"`
 			Column        int                        `json:"column"`
 			Reference     string                     `json:"reference"`
+			Type          string                     `json:"type,omitempty"`
+			TypesObserved []string                   `json:"typesObserved,omitempty"`
 			Steps         []checker.TypewakeFlowStep `json:"steps"`
 			Omitted       int                        `json:"omitted"`
 			Diagnostics   []typewakeDiagnostic       `json:"diagnostics"`
-		}{1, file.FileName(), line + 1, int(column) + 1, node.Text(), steps, omitted, details}
+		}{1, file.FileName(), line + 1, int(column) + 1, node.Text(), resolvedType, resolved, steps, omitted, details}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
 		}
 		return 0
 	}
+	if resolvedType != "" {
+		fmt.Printf("%d:%d %s: %s\n", line+1, int(column)+1, node.Text(), resolvedType)
+	} else if len(resolved) != 0 {
+		fmt.Printf("%d:%d %s had different types across checks: %s\n", line+1, int(column)+1, node.Text(), strings.Join(resolved, "; "))
+	}
 	if len(steps) == 0 {
-		fmt.Printf("No supported flow steps observed for %s at %d:%d.\n", node.Text(), line+1, int(column)+1)
+		fmt.Printf("No narrowing steps recorded for %s at %d:%d.\n", node.Text(), line+1, int(column)+1)
 	}
 	for _, s := range steps {
+		switch s.Kind {
+		case "loop-provisional":
+			fmt.Printf("Loop at %d:%d temporarily had type %s while reading %d:%d.\n", s.Line, s.Column, s.Result, s.ReferenceLine, s.ReferenceColumn)
+			continue
+		case "loop-cache-write":
+			fmt.Printf("The loop at %d:%d saved %s while checking the read at %d:%d.\n", s.Line, s.Column, s.Result, s.ReferenceLine, s.ReferenceColumn)
+			continue
+		case "loop-cache-read":
+			fmt.Printf("The read at %d:%d reused %s saved for the loop at %d:%d.\n", s.ReferenceLine, s.ReferenceColumn, s.Result, s.Line, s.Column)
+			continue
+		case "loop-computed":
+			fmt.Printf("The read at %d:%d computed %s for the loop at %d:%d.\n", s.ReferenceLine, s.ReferenceColumn, s.Result, s.Line, s.Column)
+			continue
+		}
 		fmt.Printf("%d:%d %s ", s.Line, s.Column, s.Kind)
 		switch s.Kind {
 		case "conditional":

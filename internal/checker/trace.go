@@ -39,6 +39,7 @@ type TypewakeEvent struct {
 	ExtendsID uint64            `json:"extendsId,omitzero"`
 	InferIDs  map[string]uint64 `json:"inferIds,omitzero"`
 	ResultID  uint64            `json:"resultId,omitzero"`
+	checkType *Type
 }
 
 type typewakeEvent struct {
@@ -95,6 +96,14 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, 
 		}
 		return messages
 	}
+}
+
+// Expand an opaque object operand for display after recording the trace.
+func (c *Checker) TypewakeDisplayCheck(event TypewakeEvent) string {
+	if event.checkType == nil {
+		return event.Check
+	}
+	return c.TypeToString(event.checkType)
 }
 
 func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int) {
@@ -166,6 +175,9 @@ func (e typewakeEvent) decision(kind string, check, extends *Type, ctx *Inferenc
 	e.Check = typewakeType(check, 0)
 	e.Extends = typewakeType(extends, 0)
 	if e.capture != nil {
+		if strings.HasPrefix(e.Check, "Object#") {
+			e.checkType = check
+		}
 		e.CheckID = uint64(check.id)
 		e.ExtendsID = uint64(extends.id)
 	}

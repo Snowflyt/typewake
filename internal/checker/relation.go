@@ -41,6 +41,7 @@ type TypewakeRejection struct {
 
 type TypewakeUnionArm struct {
 	Type      string             `json:"type"`
+	Label     string             `json:"label,omitempty"`
 	Phase     string             `json:"phase"`
 	Outcome   string             `json:"outcome"`
 	Rejection *TypewakeRejection `json:"rejection,omitempty"`
@@ -53,6 +54,7 @@ type TypewakeUnionComparison struct {
 	OmittedArms    int                  `json:"omittedArms,omitzero"`
 	DiagnosticType string               `json:"diagnosticType,omitempty"`
 	DiagnosticRule string               `json:"diagnosticRule,omitempty"`
+	SourceLabel    string               `json:"sourceLabel,omitempty"`
 }
 
 type typewakeUnionArm struct {
@@ -133,6 +135,49 @@ type typewakeRelationCapture struct {
 	omitted    int
 }
 
+// Short labels use a distinct literal property on every observed member.
+func (c *Checker) typewakeUnionLabels(arms []typewakeUnionArm) (string, map[*Type]string) {
+	if len(arms) < 2 {
+		return "", nil
+	}
+	for _, property := range c.getPropertiesOfType(arms[0].target) {
+		labels := make(map[*Type]string)
+		values := make(map[string]bool)
+		for _, arm := range arms {
+			if _, exists := labels[arm.target]; exists {
+				continue
+			}
+			value := c.typewakeLiteralLabel(arm.target, property.Name)
+			if value == "" {
+				labels = nil
+				break
+			}
+			if values[value] {
+				labels = nil
+				break
+			}
+			values[value] = true
+			labels[arm.target] = value
+		}
+		if len(labels) > 1 {
+			return property.Name, labels
+		}
+	}
+	return "", nil
+}
+
+func (c *Checker) typewakeLiteralLabel(t *Type, property string) string {
+	value := c.getTypeOfPropertyOfType(t, property)
+	if value == nil {
+		return ""
+	}
+	value = c.getNonUndefinedType(value)
+	if value.flags&(TypeFlagsStringOrNumberLiteral|TypeFlagsBooleanLiteral) == 0 {
+		return ""
+	}
+	return property + ": " + c.TypeToString(value)
+}
+
 func (c *Checker) TypewakeRelationAtLine(ctx context.Context, file *ast.SourceFile, line int) ([]TypewakeRelationHit, int, []TypewakeUnionComparison) {
 	capture := &typewakeRelationCapture{file: file, line: line, origins: make(map[typewakeRelationKey]typewakeComparison)}
 	func() {
@@ -165,8 +210,18 @@ func (c *Checker) TypewakeRelationAtLine(ctx context.Context, file *ast.SourceFi
 		}
 		seen[trace.typewakeComparison] = len(unions)
 		union := TypewakeUnionComparison{At: site(trace.typewakeComparison), Outcome: typewakeOutcome(trace.result), OmittedArms: trace.omitted}
+		property, labels := c.typewakeUnionLabels(trace.arms)
+		if property != "" {
+			sourceLabel := c.typewakeLiteralLabel(trace.source, property)
+			for _, label := range labels {
+				if sourceLabel == label {
+					union.SourceLabel = label
+					break
+				}
+			}
+		}
 		for _, arm := range trace.arms {
-			out := TypewakeUnionArm{Type: c.TypeToString(arm.target), Phase: arm.phase, Outcome: typewakeOutcome(arm.result)}
+			out := TypewakeUnionArm{Type: c.TypeToString(arm.target), Label: labels[arm.target], Phase: arm.phase, Outcome: typewakeOutcome(arm.result)}
 			if witness := arm.rejection; len(witness.path) != 0 {
 				out.Rejection = &TypewakeRejection{Path: witness.path}
 				if witness.source != nil && witness.target != nil {
