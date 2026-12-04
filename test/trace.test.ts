@@ -853,6 +853,13 @@ void test("flow reports the conditional result before the assignment and guard",
   assert.equal(picked.diagnostics[0].code, 18046);
   assert.equal(picked.omitted, 0);
 
+  const plain = spawnSync(typewake, ["flow", "flow.ts:7:3", "--project", "flow-project.json"], {
+    cwd: fixtures,
+    encoding: "utf8",
+  });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /if true: Bare; if false: Flagged; result: Bare/);
+
   const property = spawnSync(typewake, ["flow", "flow.ts:7:10", "--project", "flow-project.json"], {
     cwd: fixtures,
     encoding: "utf8",
@@ -1531,4 +1538,19 @@ void test("flow follows a loop cache hit back to the earlier check", (t) => {
     assert.equal(patched.stdout, plain.stdout, file);
     assert.equal(patched.stderr, plain.stderr, file);
   }
+});
+
+void test("flow shows a repeated recursive assignment once", () => {
+  const args = ["flow", "flow-recursive.js:7:10", "--project", "flow-recursive-project.json"];
+  const plain = spawnSync(typewake, args, { cwd: fixtures, encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout.match(/6:3 assignment/g)?.length, 1);
+  assert.match(plain.stdout, /assigned any → string \| false/);
+
+  const json = spawnSync(typewake, [...args, "--json"], { cwd: fixtures, encoding: "utf8" });
+  assert.equal(json.status, 0, json.stderr);
+  const report: { steps: { assigned: string; result: string }[] } = JSON.parse(json.stdout);
+  assert.equal(report.steps.length, 1);
+  assert.equal(report.steps[0].assigned, "any");
+  assert.equal(report.steps[0].result, "string | false");
 });

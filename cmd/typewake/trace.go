@@ -1081,15 +1081,15 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("%d:%d %s ", s.Line, s.Column, s.Kind)
 		switch s.Kind {
 		case "conditional":
-			fmt.Printf("(%s): true %s", s.Condition, s.WhenTrue)
+			fmt.Printf("(%s): if true: %s", s.Condition, s.WhenTrue)
 			if s.WhenTrueOrigin != "" {
 				fmt.Printf(" (%s)", s.WhenTrueOrigin)
 			}
-			fmt.Printf(", false %s", s.WhenFalse)
+			fmt.Printf("; if false: %s", s.WhenFalse)
 			if s.WhenFalseOrigin != "" {
 				fmt.Printf(" (%s)", s.WhenFalseOrigin)
 			}
-			fmt.Printf(" → %s", s.Result)
+			fmt.Printf("; result: %s", s.Result)
 			if s.RetainedArm != "" {
 				fmt.Printf(" (retained %s arm's type)", s.RetainedArm)
 			}
