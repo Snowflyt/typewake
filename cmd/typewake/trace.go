@@ -819,15 +819,18 @@ func printTypewakeOrigins(events []checker.TypewakeEvent, steps map[uint64]check
 }
 
 type typewakeDiagnostic struct {
-	Code    int32                `json:"code"`
-	Message string               `json:"message"`
-	Details []typewakeDiagnostic `json:"details,omitempty"`
+	Code         int32                `json:"code"`
+	Line         int                  `json:"line,omitempty"`
+	Column       int                  `json:"column,omitempty"`
+	InNestedCall bool                 `json:"inNestedCall,omitzero"`
+	Message      string               `json:"message"`
+	Details      []typewakeDiagnostic `json:"details,omitempty"`
 }
 
 func typewakeDiagnostics(messages []*ast.Diagnostic) []typewakeDiagnostic {
 	var details []typewakeDiagnostic
 	for _, message := range messages {
-		details = append(details, typewakeDiagnostic{message.Code(), message.Localize(locale.Default), typewakeDiagnostics(message.MessageChain())})
+		details = append(details, typewakeDiagnostic{Code: message.Code(), Message: message.Localize(locale.Default), Details: typewakeDiagnostics(message.MessageChain())})
 	}
 	return details
 }
@@ -912,6 +915,32 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 	}
 
+	locate := func(messages []*ast.Diagnostic) []typewakeDiagnostic {
+		result := typewakeDiagnostics(messages)
+		for i, message := range messages {
+			line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, message.Pos())
+			result[i].Line, result[i].Column = line+1, int(column)+1
+		}
+		return result
+	}
+	callDiagnostics, enclosingDiagnostics := locate(details), locate(enclosingDetails)
+	hasLocalDiagnostic := false
+	for i, diagnostic := range details {
+		inner := astnav.GetTouchingToken(file, diagnostic.Pos())
+		for inner != nil && !ast.IsCallExpression(inner) && !ast.IsNewExpression(inner) {
+			inner = inner.Parent
+		}
+		if inner != nil && inner != node && diagnostic.End() <= inner.End() && diagnostic.Pos() >= scanner.GetTokenPosOfNode(inner, file, false) {
+			for parent := inner.Parent; parent != nil; parent = parent.Parent {
+				if parent == node {
+					callDiagnostics[i].InNestedCall = true
+					break
+				}
+			}
+		}
+		hasLocalDiagnostic = hasLocalDiagnostic || !callDiagnostics[i].InNestedCall
+	}
+
 	type calleeInitializer struct {
 		Line   int    `json:"line"`
 		Column int    `json:"column"`
@@ -936,7 +965,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			CalleeInitializer    *calleeInitializer   `json:"calleeInitializer,omitempty"`
 			Diagnostics          []typewakeDiagnostic `json:"diagnostics"`
 			EnclosingDiagnostics []typewakeDiagnostic `json:"enclosingDiagnostics,omitempty"`
-		}{1, file.FileName(), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, typewakeDiagnostics(details)...), typewakeDiagnostics(enclosingDetails)}
+		}{1, file.FileName(), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, callDiagnostics...), enclosingDiagnostics}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
@@ -980,10 +1009,13 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("  return inference cycle: reading %s at %d:%d follows the assignment at %d:%d to narrow %s. This call asks for the same function's return type before it is known.\n",
 			cycle.Variable, cycle.ReadLine, cycle.ReadColumn, cycle.AssignmentLine, cycle.AssignmentColumn, cycle.DeclaredType)
 	}
-	if len(call.Rejected) == 0 {
-		fmt.Printf("  call returns: %s\n", call.ReturnType)
-	} else {
+	switch {
+	case len(call.Rejected) != 0:
 		fmt.Printf("  return type after error: %s\n", call.ReturnType)
+	case hasLocalDiagnostic:
+		fmt.Printf("  return type: %s\n", call.ReturnType)
+	default:
+		fmt.Printf("  call returns: %s\n", call.ReturnType)
 	}
 	if selected := call.SelectedOverload; selected != nil {
 		check := "subtype"
@@ -1003,11 +1035,15 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	if call.EnclosingReturn != "" {
 		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)
 	}
-	for _, diagnostic := range enclosingDetails {
-		fmt.Printf("  enclosing TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
+	for _, diagnostic := range enclosingDiagnostics {
+		fmt.Printf("  enclosing TS%d at %d:%d: %s\n", diagnostic.Code, diagnostic.Line, diagnostic.Column, diagnostic.Message)
 	}
-	for _, diagnostic := range details {
-		fmt.Printf("  TS%d: %s\n", diagnostic.Code(), diagnostic.Localize(locale.Default))
+	for _, diagnostic := range callDiagnostics {
+		scope := ""
+		if diagnostic.InNestedCall {
+			scope = " in nested call"
+		}
+		fmt.Printf("  TS%d%s at %d:%d: %s\n", diagnostic.Code, scope, diagnostic.Line, diagnostic.Column, diagnostic.Message)
 	}
 	if initializer != nil {
 		fmt.Printf("  callee gets its type from %s:%d:%d: %s\n", inputFileName, initializer.Line, initializer.Column, initializer.Source)
