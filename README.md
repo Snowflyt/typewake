@@ -33,7 +33,7 @@ At the prompt, `why` shows the compiler diagnostic for a failed `extends` compar
 ./typewake call src/api.ts:42:18 --project tsconfig.json --json
 ```
 
-Point at the callee or an argument. typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
+Point at the callee or an argument. For TS7023, use the function-name location printed by the compiler; typewake follows the recorded recursive call and prints its location. typewake checks the file in compiler order and selects the innermost call at that position. You can inspect a call even when its arguments all pass, for example when an async callback returns the wrong type.
 
 - `contextualType` is the type expected at the call expression. `inferenceSource` is the input recorded when the checker used return-type context to infer a generic argument. They can differ.
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
