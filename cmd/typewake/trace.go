@@ -33,7 +33,7 @@ func printTypewakeHelp() {
 
 Usage:
   typewake flow FILE:LINE:COLUMN       Why does this variable have this type?
-  typewake call FILE:LINE:COLUMN       What did this call infer, return, or reject?
+  typewake call FILE:LINE:COLUMN       Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
   typewake tsc [options]              Run the bundled TypeScript compiler
@@ -62,7 +62,8 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "Loop steps follow the checker’s order, showing both the loop header and the read that used its type.")
 			fmt.Fprintln(out, "Example: typewake flow src/index.ts:42:18")
 		case "call":
-			fmt.Fprintln(out, "Point anywhere inside the call, including an argument or the function name.")
+			fmt.Fprintln(out, "Point inside the call, on the callee or an argument.")
+			fmt.Fprintln(out, "For TS7023, use the function-name location from the diagnostic to follow a recorded recursive call.")
 			fmt.Fprintln(out, "Shows inferred types and what the call returns, even if the error is outside it.")
 			fmt.Fprintln(out, "Example: typewake call src/index.ts:42:18")
 		case "relation":
@@ -195,11 +196,17 @@ func runTypewakeTrace(args []string, command string) int {
 		return printTypewakeFlow(c, file, node, outputJSON)
 	}
 	if command == "call" {
-		for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
+		if node != nil && node.Parent != nil && ast.IsFunctionLike(node.Parent) &&
+			ast.GetNameOfDeclaration(node.Parent) == node &&
+			position >= scanner.GetTokenPosOfNode(node, file, false) && position < node.End() {
 			node = node.Parent
-		}
-		if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
-			return typewakeUsageError("no call at that position; point at the function name or an argument")
+		} else {
+			for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
+				node = node.Parent
+			}
+			if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+				return typewakeUsageError("no call at that position; point at the callee, an argument, or the TS7023 diagnostic location")
+			}
 		}
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
@@ -825,7 +832,12 @@ func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 }
 
 func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, outputJSON bool) int {
-	call, enclosing, diagnostics := c.TypewakeCheckCall(context.Background(), node)
+	call, target, enclosing, diagnostics := c.TypewakeCheckCall(context.Background(), node)
+	if target == nil {
+		return typewakeUsageError("no recursive return cycle through an assignment was recorded here; point inside the call to inspect it")
+	}
+	fromDeclaration := node != target
+	node = target
 	start := scanner.GetTokenPosOfNode(node, file, false)
 	line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
 	source := scanner.GetTextOfNode(node)
@@ -875,7 +887,11 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		return 0
 	}
 
-	fmt.Println(source)
+	if fromDeclaration {
+		fmt.Printf("Recursive call at %d:%d: %s\n", line+1, col+1, source)
+	} else {
+		fmt.Println(source)
+	}
 	if call.ContextualType != "" {
 		label := "contextual type"
 		if call.ContextualType == call.InferenceSource {

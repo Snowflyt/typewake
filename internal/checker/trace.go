@@ -351,8 +351,8 @@ type typewakeCovariantMerge struct {
 }
 
 type typewakeReturnRead struct {
-	reference, assignment *ast.Node
-	declared              *Type
+	reference, assignment, call *ast.Node
+	declared                    *Type
 }
 
 type typewakeCallCapture struct {
@@ -479,23 +479,32 @@ func (c *Checker) typewakeCallBindings(bindings []typewakeCallBinding) []Typewak
 func (c *Checker) typewakeUnionAssignedType(f *FlowState, flow *ast.FlowNode) *Type {
 	capture := c.typewakeCall
 	if capture == nil || f.reference.Parent == nil || !ast.IsReturnStatement(f.reference.Parent) ||
-		flow.Node.Parent == nil || !ast.IsBinaryExpression(flow.Node.Parent) ||
-		ast.SkipParentheses(flow.Node.Parent.AsBinaryExpression().Right) != capture.node {
+		flow.Node.Parent == nil || !ast.IsBinaryExpression(flow.Node.Parent) {
+		return c.getInitialOrAssignedType(f, flow)
+	}
+	rhs := ast.SkipParentheses(flow.Node.Parent.AsBinaryExpression().Right)
+	if rhs == nil || capture.node != nil && rhs != capture.node ||
+		!ast.IsCallExpression(rhs) && !ast.IsNewExpression(rhs) {
 		return c.getInitialOrAssignedType(f, flow)
 	}
 
 	prior := capture.readingReturn
-	capture.readingReturn = &typewakeReturnRead{f.reference, flow.Node, f.declaredType}
+	capture.readingReturn = &typewakeReturnRead{f.reference, flow.Node, rhs, f.declaredType}
 	defer func() { capture.readingReturn = prior }()
 	return c.getInitialOrAssignedType(f, flow)
 }
 
-func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (TypewakeCall, *ast.Node, []*ast.Diagnostic) {
-	enclosing := call.Parent
-	for enclosing != nil && !ast.IsFunctionLike(enclosing) {
-		enclosing = enclosing.Parent
+func (c *Checker) TypewakeCheckCall(ctx context.Context, node *ast.Node) (TypewakeCall, *ast.Node, *ast.Node, []*ast.Diagnostic) {
+	call, enclosing := node, node
+	if ast.IsFunctionLike(node) {
+		call = nil
+	} else {
+		enclosing = node.Parent
+		for enclosing != nil && !ast.IsFunctionLike(enclosing) {
+			enclosing = enclosing.Parent
+		}
 	}
-	file := ast.GetSourceFileOfNode(call)
+	file := ast.GetSourceFileOfNode(node)
 	var diagnostics []*ast.Diagnostic
 	capture := &typewakeCallCapture{
 		node:            call,
@@ -510,6 +519,13 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 		// A type query can resolve this call in a different order than a normal check.
 		diagnostics = c.GetDiagnostics(ctx, file)
 	}()
+
+	if call == nil {
+		if capture.returnCycle == nil {
+			return TypewakeCall{}, nil, enclosing, diagnostics
+		}
+		call = capture.returnCycle.call
+	}
 
 	out := TypewakeCall{Rejected: make([]TypewakeRejectedArgument, 0, len(capture.rejections))}
 	selected := c.getResolvedSignature(call, nil, CheckModeNormal)
@@ -549,5 +565,5 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 			out.Rejected = append(out.Rejected, rejected)
 		}
 	}
-	return out, enclosing, diagnostics
+	return out, call, enclosing, diagnostics
 }

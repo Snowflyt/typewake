@@ -365,6 +365,7 @@ void test("shows typewake help and the pinned compiler version", () => {
   assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
   assert.match(help.stdout, /flow FILE:LINE:COLUMN\s+Why does this variable have this type/);
   assert.match(help.stdout, /relation FILE:LINE\s+Why didn.t this type match/);
+  assert.match(help.stdout, /call FILE:LINE:COLUMN[^\n]*TS7023 location/);
   assert.match(help.stdout, /typewake tsc \[options\]\s+Run the bundled TypeScript compiler/);
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
@@ -1601,4 +1602,39 @@ void test("call shows the return inference cycle through a union assignment", (t
       [native.status, native.stdout, native.stderr],
     );
   }
+});
+
+void test("call accepts the TS7023 diagnostic location and follows the recorded call", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-call-diagnostic-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const original = readFileSync(join(fixtures, "flow-recursive.js"), "utf8");
+  const config = readFileSync(join(fixtures, "flow-recursive-project.json"), "utf8");
+  writeFileSync(join(dir, "tsconfig.json"), config);
+  const file = join(dir, "flow-recursive.js");
+  const source = original.replace("  answer = why", "  void why(value, other);\n  answer = why");
+  writeFileSync(file, source);
+  const diagnosticLocation = "flow-recursive.js:2:26";
+
+  const compiler = spawnSync(typewake, ["tsc", "--pretty", "false"], { cwd: dir, encoding: "utf8" });
+  assert.equal(compiler.status, 1);
+  assert.match(compiler.stdout, /flow-recursive\.js\(2,26\): error TS7023/);
+
+  const plain = spawnSync(typewake, ["call", diagnosticLocation], { cwd: dir, encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /^Recursive call at 7:12: why\(value, other\)/);
+  assert.match(plain.stdout, /reading answer at 8:10 follows the assignment at 7:3/);
+
+  const json = spawnSync(typewake, ["call", diagnosticLocation, "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(json.status, 0, json.stderr);
+  const report = JSON.parse(json.stdout) as { line: number; column: number; enclosingDiagnostics: { code: number }[] };
+  assert.deepEqual([report.line, report.column], [7, 12]);
+  assert.equal(report.enclosingDiagnostics[0].code, 7023);
+
+  writeFileSync(file, source.replace("  /** @type {string | false} */", "  /** @type {string} */"));
+  const control = spawnSync(typewake, ["call", diagnosticLocation], { cwd: dir, encoding: "utf8" });
+  assert.equal(control.status, 2);
+  assert.match(control.stderr, /no recursive return cycle.*point inside the call/);
 });
