@@ -971,6 +971,21 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	} else {
 		fmt.Printf("  return type after error: %s\n", call.ReturnType)
 	}
+	if selected := call.SelectedOverload; selected != nil {
+		check := "subtype"
+		if selected.Relation == "assignable" {
+			check = "assignability"
+		}
+		fmt.Printf("  selected overload (%s check): %s", check, selected.Signature)
+		if selected.File != "" {
+			name := selected.File
+			if name == file.FileName() {
+				name = inputFileName
+			}
+			fmt.Printf(" at %s:%d:%d", name, selected.Line, selected.Column)
+		}
+		fmt.Println()
+	}
 	if call.EnclosingReturn != "" {
 		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)
 	}

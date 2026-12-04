@@ -82,7 +82,27 @@ diff --git a/checker.go b/checker.go
  				c.inferTypes(inferences, source, target, InferencePriorityNone, false)
  			})
  			// If the type parameters for which we produced candidates do not have any inferences yet,
-@@ -9039,6 +9047,9 @@
+@@ -8896,11 +8904,17 @@
+ 	// is just important for choosing the best signature. So in the case where there is only one
+ 	// signature, the subtype pass is useless. So skipping it is an optimization.
+ 	var result *Signature
++	relation := c.subtypeRelation
+ 	if len(s.candidates) > 1 {
+-		result = c.chooseOverload(&s, c.subtypeRelation)
++		result = c.chooseOverload(&s, relation)
+ 	}
+ 	if result == nil {
+-		result = c.chooseOverload(&s, c.assignableRelation)
++		relation = c.assignableRelation
++		result = c.chooseOverload(&s, relation)
++	}
++	if capture := c.typewakeCall; capture != nil && capture.node == node && len(s.candidates) > 1 {
++		capture.selectedOverload = result
++		capture.overloadRelation = relation
+ 	}
+ 	if result != nil {
+ 		return result
+@@ -9039,6 +9053,9 @@
  				inferredTypeParameters = inferenceContext.inferredTypeParameters
  			}
  			checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferredTypeParameters)
@@ -92,7 +112,7 @@ diff --git a/checker.go b/checker.go
  			// If the original signature has a generic rest type, instantiation may produce a
  			// signature with different arity and we need to perform another arity check.
  			if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9061,6 +9072,9 @@
+@@ -9061,6 +9078,9 @@
  			if inferenceContext != nil {
  				typeArgumentTypes := c.inferTypeArguments(s.node, candidate, s.args, s.argCheckMode, inferenceContext)
  				checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferenceContext.inferredTypeParameters)
@@ -102,7 +122,7 @@ diff --git a/checker.go b/checker.go
  				// If the original signature has a generic rest type, instantiation may produce a
  				// signature with different arity and we need to perform another arity check.
  				if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9277,6 +9291,17 @@
+@@ -9277,6 +9297,17 @@
  			effectiveCheckArgumentNode := c.getEffectiveCheckNode(arg)
  			if !c.checkTypeRelatedToAndOptionallyElaborate(checkArgType, paramType, relation, core.IfElse(reportErrors, effectiveCheckArgumentNode, nil), effectiveCheckArgumentNode, headMessage, diagnosticOutput) {
  				c.maybeAddMissingAwaitInfo(arg, checkArgType, paramType, relation, reportErrors, diagnosticOutput)
@@ -120,7 +140,7 @@ diff --git a/checker.go b/checker.go
  				return false
  			}
  		}
-@@ -9364,6 +9389,11 @@
+@@ -9364,6 +9395,11 @@
  }
  
  func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args []*ast.Node, checkMode CheckMode, context *InferenceContext) []*Type {
@@ -132,7 +152,7 @@ diff --git a/checker.go b/checker.go
  	if ast.IsJsxOpeningLikeElement(node) {
  		return c.inferJsxTypeArguments(node, signature, checkMode, context)
  	}
-@@ -9409,6 +9439,9 @@
+@@ -9409,6 +9445,9 @@
  					} else {
  						inferenceSourceType = instantiatedType
  					}
@@ -142,7 +162,7 @@ diff --git a/checker.go b/checker.go
  					// Inferences made from return types have lower priority than all other inferences.
  					c.inferTypes(context.inferences, inferenceSourceType, inferenceTargetType, InferencePriorityReturnType, false)
  				}
-@@ -10911,7 +10944,11 @@
+@@ -10911,7 +10950,11 @@
  	c.checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType(cond.Condition, t, cond.WhenTrue)
  	type1 := c.checkExpressionEx(cond.WhenTrue, checkMode)
  	type2 := c.checkExpressionEx(cond.WhenFalse, checkMode)
@@ -155,7 +175,7 @@ diff --git a/checker.go b/checker.go
  }
  
  func (c *Checker) checkTruthinessExpression(node *ast.Node, checkMode CheckMode) *Type {
-@@ -19393,7 +19430,7 @@
+@@ -19393,7 +19436,7 @@
  		c.inferTypes(context.inferences, source, target, InferencePriorityNone, false)
  	})
  	if inferenceContext == nil {
@@ -164,7 +184,7 @@ diff --git a/checker.go b/checker.go
  			c.inferTypes(context.inferences, source, target, InferencePriorityReturnType, false)
  		})
  	}
-@@ -19908,6 +19945,9 @@
+@@ -19908,6 +19951,9 @@
  		return sig.resolvedReturnType
  	}
  	if !c.pushTypeResolution(sig, TypeSystemPropertyNameResolvedReturnType) {
@@ -174,7 +194,7 @@ diff --git a/checker.go b/checker.go
  		return c.errorType
  	}
  	var t *Type
-@@ -22020,7 +22060,7 @@
+@@ -22020,7 +22066,7 @@
  		if tr := c.tracer; tr != nil {
  			tr.Instant(tracing.PhaseCheckTypes, "instantiateType_DepthLimit", map[string]any{"typeId": t.id, "instantiationDepth": c.instantiationDepth, "instantiationCount": c.instantiationCount})
  		}
@@ -183,7 +203,7 @@ diff --git a/checker.go b/checker.go
  		return c.errorType
  	}
  	index := c.findActiveMapper(m)
-@@ -24209,14 +24249,23 @@
+@@ -24209,14 +24255,23 @@
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
@@ -208,7 +228,7 @@ diff --git a/checker.go b/checker.go
  			return c.errorType
  		}
  		checkType := c.instantiateType(c.getActualTypeVariable(root.checkType), mapper)
-@@ -24235,6 +24284,7 @@
+@@ -24235,6 +24290,7 @@
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -216,7 +236,7 @@ diff --git a/checker.go b/checker.go
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24301,7 @@
+@@ -24251,6 +24307,7 @@
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -224,7 +244,7 @@ diff --git a/checker.go b/checker.go
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24258,7 +24309,10 @@
+@@ -24258,7 +24315,10 @@
  				// We don't want inferences from constraints as they may cause us to eagerly resolve the
  				// conditional type instead of deferring resolution. Also, we always want strict function
  				// types rules (i.e. proper contravariance) for inferences.
@@ -236,7 +256,7 @@ diff --git a/checker.go b/checker.go
  			}
  			// It's possible for 'infer T' type parameters to be given uninstantiated constraints when the
  			// those type parameters are used in type references (see getInferredTypeParameterConstraint). For
-@@ -24282,7 +24336,7 @@
+@@ -24282,7 +24342,7 @@
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -245,7 +265,7 @@ diff --git a/checker.go b/checker.go
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24345,19 @@
+@@ -24291,15 +24351,19 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -265,7 +285,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24367,7 @@
+@@ -24309,6 +24373,7 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -273,7 +293,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  				}
-@@ -24321,6 +24380,7 @@
+@@ -24321,6 +24386,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -281,7 +301,7 @@ diff --git a/checker.go b/checker.go
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24390,7 @@
+@@ -24330,6 +24396,7 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -289,7 +309,7 @@ diff --git a/checker.go b/checker.go
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24398,7 @@
+@@ -24337,6 +24404,7 @@
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -297,7 +317,7 @@ diff --git a/checker.go b/checker.go
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24408,9 @@
+@@ -24346,8 +24414,9 @@
  		break
  	}
  	if extraTypes != nil {
