@@ -1855,3 +1855,54 @@ choose({})
   assert.equal(wakeRun.stdout, stockRun.stdout);
   assert.equal(wakeRun.stderr, stockRun.stderr);
 });
+
+void test("locates a diagnostic shared by nested calls", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-nested-call-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(
+    join(dir, "nested.ts"),
+    "new Promise(resolve => { resolve(); });\nnew Promise<void>(resolve => { resolve(); });\n",
+  );
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: { strict: true, target: "es2022", noEmit: true },
+      files: ["nested.ts"],
+    }),
+  );
+
+  for (const [location, label, returnType, nested] of [
+    ["1:5", "call returns", "Promise<unknown>", true],
+    ["1:26", "return type", "void", false],
+  ] as const) {
+    const args = ["call", `nested.ts:${location}`];
+    const plain = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.ok(plain.stdout.includes(`  ${label}: ${returnType}\n`));
+    assert.ok(plain.stdout.includes(`TS2794${nested ? " in nested call" : ""} at 1:26:`));
+    assert.doesNotMatch(plain.stdout, /return type after error/);
+    const json = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(json.status, 0, json.stderr);
+    const { diagnostics } = JSON.parse(json.stdout) as {
+      diagnostics: { code: number; line: number; column: number; inNestedCall?: boolean }[];
+    };
+    assert.equal(diagnostics.length, 1);
+    assert.partialDeepStrictEqual(diagnostics[0], { code: 2794, line: 1, column: 26 });
+    assert.equal(diagnostics[0]?.inNestedCall, nested ? true : undefined);
+  }
+
+  for (const [location, returnType] of [
+    ["2:5", "Promise<void>"],
+    ["2:32", "void"],
+  ] as const) {
+    const run = spawnSync(typewake, ["call", `nested.ts:${location}`], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(run.stdout.includes(`  call returns: ${returnType}\n`));
+    assert.doesNotMatch(run.stdout, /TS2794/);
+  }
+});
