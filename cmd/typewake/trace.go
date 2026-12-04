@@ -889,6 +889,10 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	for _, binding := range call.Bindings {
 		printTypewakeCallBinding("  ", binding)
 	}
+	if cycle := call.ReturnCycle; cycle != nil {
+		fmt.Printf("  return inference cycle: reading %s at %d:%d follows the assignment at %d:%d to narrow %s. This call asks for the same function's return type before it is known.\n",
+			cycle.Variable, cycle.ReadLine, cycle.ReadColumn, cycle.AssignmentLine, cycle.AssignmentColumn, cycle.DeclaredType)
+	}
 	fmt.Printf("  call returns: %s\n", call.ReturnType)
 	if call.EnclosingReturn != "" {
 		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)

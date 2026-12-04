@@ -1554,3 +1554,51 @@ void test("flow shows a repeated recursive assignment once", () => {
   assert.equal(report.steps[0].assigned, "any");
   assert.equal(report.steps[0].result, "string | false");
 });
+
+void test("call shows the return inference cycle through a union assignment", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-return-cycle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const original = readFileSync(join(fixtures, "flow-recursive.js"), "utf8");
+  const config = readFileSync(join(fixtures, "flow-recursive-project.json"), "utf8");
+  writeFileSync(join(dir, "tsconfig.json"), config);
+  const file = join(dir, "flow-recursive.js");
+
+  for (const [source, returns, cycle] of [
+    [original, "any", true],
+    [original.replace("  /** @type {string | false} */", ""), "string", false],
+    [original.replace("  /** @type {string | false} */", "  /** @type {string} */"), "string", false],
+    [
+      original.replace("const compare = function", "const compare = /** @returns {string | false} */ function"),
+      "string | false",
+      false,
+    ],
+    [original.replace("return answer;", 'return "";'), "string", false],
+    [original.replace("answer = why(", "answer = compare("), "string | false", false],
+  ] as const) {
+    writeFileSync(file, source);
+    const location = "flow-recursive.js:6:12";
+    const json = spawnSync(typewake, ["call", location, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(json.status, 0, json.stderr);
+    const report = JSON.parse(json.stdout) as { returnType: string; returnCycle?: unknown };
+    assert.equal(report.returnType, returns);
+    assert.deepEqual(report.returnCycle, cycle ? {
+      variable: "answer",
+      declaredType: "string | false",
+      readLine: 7,
+      readColumn: 10,
+      assignmentLine: 6,
+      assignmentColumn: 3,
+    } : undefined);
+    const plain = spawnSync(typewake, ["call", location], { cwd: dir, encoding: "utf8" });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(plain.stdout.includes("return inference cycle:"), cycle);
+
+    const native = compile(stock, ["--noEmit", "--allowJs", "--checkJs", file]);
+    const patched = compile(typewake, ["--noEmit", "--allowJs", "--checkJs", file]);
+    assert.equal(native.status, cycle ? 1 : 0);
+    assert.deepEqual(
+      [patched.status, patched.stdout, patched.stderr],
+      [native.status, native.stdout, native.stderr],
+    );
+  }
+});
