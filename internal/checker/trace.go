@@ -320,7 +320,17 @@ type TypewakeRejectedArgument struct {
 	Bindings []TypewakeCallBinding `json:"bindings,omitempty"`
 }
 
+type TypewakeReturnCycle struct {
+	Variable         string `json:"variable"`
+	DeclaredType     string `json:"declaredType"`
+	ReadLine         int    `json:"readLine"`
+	ReadColumn       int    `json:"readColumn"`
+	AssignmentLine   int    `json:"assignmentLine"`
+	AssignmentColumn int    `json:"assignmentColumn"`
+}
+
 type TypewakeCall struct {
+	ReturnCycle         *TypewakeReturnCycle       `json:"returnCycle,omitempty"`
 	ContextualType      string                     `json:"contextualType,omitempty"`
 	InferenceSource     string                     `json:"inferenceSource,omitempty"`
 	ReturnType          string                     `json:"returnType"`
@@ -340,14 +350,21 @@ type typewakeCovariantMerge struct {
 	result *Type
 }
 
+type typewakeReturnRead struct {
+	reference, assignment *ast.Node
+	declared              *Type
+}
+
 type typewakeCallCapture struct {
-	inferenceScope  *InferenceContext
-	covariantMerges map[*InferenceInfo]typewakeCovariantMerge
-	covariantArms   map[*InferenceInfo]map[*Type]*Type
-	node            *ast.Node
-	attempts        map[*Signature]typewakeCallAttempt
-	returnSources   map[*InferenceContext]*Type
-	rejections      []typewakeRejectedArgument
+	enclosing                  *ast.Node
+	readingReturn, returnCycle *typewakeReturnRead
+	inferenceScope             *InferenceContext
+	covariantMerges            map[*InferenceInfo]typewakeCovariantMerge
+	covariantArms              map[*InferenceInfo]map[*Type]*Type
+	node                       *ast.Node
+	attempts                   map[*Signature]typewakeCallAttempt
+	returnSources              map[*InferenceContext]*Type
+	rejections                 []typewakeRejectedArgument
 }
 
 type typewakeCallBinding struct {
@@ -459,11 +476,30 @@ func (c *Checker) typewakeCallBindings(bindings []typewakeCallBinding) []Typewak
 	return result
 }
 
+func (c *Checker) typewakeUnionAssignedType(f *FlowState, flow *ast.FlowNode) *Type {
+	capture := c.typewakeCall
+	if capture == nil || f.reference.Parent == nil || !ast.IsReturnStatement(f.reference.Parent) ||
+		flow.Node.Parent == nil || !ast.IsBinaryExpression(flow.Node.Parent) ||
+		ast.SkipParentheses(flow.Node.Parent.AsBinaryExpression().Right) != capture.node {
+		return c.getInitialOrAssignedType(f, flow)
+	}
+
+	prior := capture.readingReturn
+	capture.readingReturn = &typewakeReturnRead{f.reference, flow.Node, f.declaredType}
+	defer func() { capture.readingReturn = prior }()
+	return c.getInitialOrAssignedType(f, flow)
+}
+
 func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (TypewakeCall, *ast.Node, []*ast.Diagnostic) {
+	enclosing := call.Parent
+	for enclosing != nil && !ast.IsFunctionLike(enclosing) {
+		enclosing = enclosing.Parent
+	}
 	file := ast.GetSourceFileOfNode(call)
 	var diagnostics []*ast.Diagnostic
 	capture := &typewakeCallCapture{
 		node:            call,
+		enclosing:       enclosing,
 		attempts:        make(map[*Signature]typewakeCallAttempt),
 		returnSources:   make(map[*InferenceContext]*Type),
 		covariantMerges: make(map[*InferenceInfo]typewakeCovariantMerge),
@@ -487,9 +523,14 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 	}
 	out.Bindings = c.typewakeCallBindings(attempt.bindings)
 
-	enclosing := call.Parent
-	for enclosing != nil && !ast.IsFunctionLike(enclosing) {
-		enclosing = enclosing.Parent
+	if cycle := capture.returnCycle; cycle != nil {
+		readLine, readColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(cycle.reference, file, false))
+		assignmentLine, assignmentColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(cycle.assignment, file, false))
+		out.ReturnCycle = &TypewakeReturnCycle{
+			Variable: scanner.GetTextOfNode(cycle.reference), DeclaredType: c.TypeToString(cycle.declared),
+			ReadLine: readLine + 1, ReadColumn: int(readColumn) + 1,
+			AssignmentLine: assignmentLine + 1, AssignmentColumn: int(assignmentColumn) + 1,
+		}
 	}
 	if enclosing != nil {
 		out.EnclosingReturn = c.TypeToString(c.getReturnTypeOfSignature(c.getSignatureFromDeclaration(enclosing)))

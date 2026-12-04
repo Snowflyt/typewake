@@ -37,6 +37,7 @@ Point at the callee or an argument. typewake checks the file in compiler order a
 
 - `contextualType` is the type expected at the call expression. `inferenceSource` is the input recorded when the checker used return-type context to infer a generic argument. They can differ.
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
+- For a recursive call evaluated while narrowing a returned local variable, `returnCycle` shows the read, the assignment that triggered the call, and the local’s declared type.
 - A binding's `covariantCandidates` and `contravariantCandidates` are the inference inputs the checker retained at that attempt’s priority. For `join(0, 1)`, the candidates can be `0` and `1` while the binding is `0 | 1`. These lists do not identify which union arm supplied a type. Each shows up to eight entries; `omittedCandidates` counts the rest.
 - `covariantMerge` records the rule and result of merging several retained covariant candidates, before any final constraint handling. In a subtype scan a later candidate replaces the current type only when it is a supertype of it. For example, this can explain why the earlier of two incomparable candidates survives.
 - `rejected` keeps the actual and expected types and bindings from a failed positional-argument check. The rejected signature can differ from the resolved one.
