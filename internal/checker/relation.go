@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"slices"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/scanner"
@@ -32,15 +33,107 @@ type typewakeRelationHit struct {
 	at, from typewakeComparison
 }
 
-type typewakeRelationCapture struct {
-	file    *ast.SourceFile
-	line    int
-	origins map[typewakeRelationKey]typewakeComparison
-	hits    []typewakeRelationHit
-	omitted int
+type TypewakeRejection struct {
+	Path   []string `json:"path"`
+	Source string   `json:"source,omitempty"`
+	Target string   `json:"target,omitempty"`
 }
 
-func (c *Checker) TypewakeRelationAtLine(ctx context.Context, file *ast.SourceFile, line int) ([]TypewakeRelationHit, int) {
+type TypewakeUnionArm struct {
+	Type      string             `json:"type"`
+	Phase     string             `json:"phase"`
+	Outcome   string             `json:"outcome"`
+	Rejection *TypewakeRejection `json:"rejection,omitempty"`
+}
+
+type TypewakeUnionComparison struct {
+	At             TypewakeRelationSite `json:"at"`
+	Outcome        string               `json:"outcome"`
+	Arms           []TypewakeUnionArm   `json:"arms,omitempty"`
+	OmittedArms    int                  `json:"omittedArms,omitzero"`
+	DiagnosticType string               `json:"diagnosticType,omitempty"`
+	DiagnosticRule string               `json:"diagnosticRule,omitempty"`
+}
+
+type typewakeUnionArm struct {
+	target    *Type
+	phase     string
+	result    Ternary
+	path      []string
+	rejection typewakeRejection
+}
+
+type typewakeRejection struct {
+	path           []string
+	source, target *Type
+}
+
+func (arm *typewakeUnionArm) reject(source, target *Type) {
+	if len(arm.rejection.path) == 0 && len(arm.path) != 0 {
+		arm.rejection = typewakeRejection{slices.Clone(arm.path), source, target}
+	}
+}
+
+// Keep only paths observed while checks that returned false were active.
+func (arm *typewakeUnionArm) enter(name string) typewakeRejection {
+	previous := arm.rejection
+	arm.path = append(arm.path, name)
+	arm.rejection = typewakeRejection{}
+	return previous
+}
+
+func (arm *typewakeUnionArm) leave(previous typewakeRejection, result Ternary) {
+	if result != TernaryFalse {
+		arm.rejection = previous
+	} else {
+		arm.reject(nil, nil)
+	}
+	arm.path = arm.path[:len(arm.path)-1]
+}
+
+type typewakeUnionComparison struct {
+	typewakeComparison
+	result         Ternary
+	arms           []typewakeUnionArm
+	omitted        int
+	diagnostic     *Type
+	diagnosticRule string
+}
+
+func (c *Checker) typewakeUnionAt(node *ast.Node, source, target *Type) *typewakeUnionComparison {
+	capture := c.typewakeRelation
+	if c.typewakeRelationNode(node) == nil || scanner.GetECMALineOfPosition(capture.file, scanner.GetTokenPosOfNode(node, capture.file, false)) != capture.line || len(capture.unions) == 16 {
+		return nil
+	}
+	trace := &typewakeUnionComparison{typewakeComparison: typewakeComparison{source, target, node}}
+	capture.unions = append(capture.unions, trace)
+	return trace
+}
+
+func typewakeOutcome(result Ternary) string {
+	switch result {
+	case TernaryTrue:
+		return "accepted"
+	case TernaryMaybe:
+		return "recursive-assumption"
+	case TernaryUnknown:
+		return "unknown"
+	default:
+		return "rejected"
+	}
+}
+
+type typewakeRelationCapture struct {
+	assignment typewakeComparison
+	unions     []*typewakeUnionComparison
+	file       *ast.SourceFile
+	line       int
+	origins    map[typewakeRelationKey]typewakeComparison
+	hits       []typewakeRelationHit
+	omitted    int
+}
+
+func (c *Checker) TypewakeRelationAtLine(ctx context.Context, file *ast.SourceFile, line int) ([]TypewakeRelationHit, int, []TypewakeUnionComparison) {
 	capture := &typewakeRelationCapture{file: file, line: line, origins: make(map[typewakeRelationKey]typewakeComparison)}
 	func() {
 		c.typewakeRelation = capture
@@ -57,7 +150,39 @@ func (c *Checker) TypewakeRelationAtLine(ctx context.Context, file *ast.SourceFi
 	for i, hit := range capture.hits {
 		hits[i] = TypewakeRelationHit{hit.name, hit.accepted, site(hit.at), site(hit.from)}
 	}
-	return hits, capture.omitted
+	var unions []TypewakeUnionComparison
+	seen := make(map[typewakeComparison]int)
+	for _, trace := range capture.unions {
+		if len(trace.arms) == 0 && trace.diagnostic == nil {
+			continue
+		}
+		if i, exists := seen[trace.typewakeComparison]; exists {
+			if trace.diagnostic != nil && unions[i].DiagnosticType == "" {
+				unions[i].DiagnosticType = c.TypeToString(trace.diagnostic)
+				unions[i].DiagnosticRule = trace.diagnosticRule
+			}
+			continue
+		}
+		seen[trace.typewakeComparison] = len(unions)
+		union := TypewakeUnionComparison{At: site(trace.typewakeComparison), Outcome: typewakeOutcome(trace.result), OmittedArms: trace.omitted}
+		for _, arm := range trace.arms {
+			out := TypewakeUnionArm{Type: c.TypeToString(arm.target), Phase: arm.phase, Outcome: typewakeOutcome(arm.result)}
+			if witness := arm.rejection; len(witness.path) != 0 {
+				out.Rejection = &TypewakeRejection{Path: witness.path}
+				if witness.source != nil && witness.target != nil {
+					out.Rejection.Source = c.TypeToString(witness.source)
+					out.Rejection.Target = c.TypeToString(witness.target)
+				}
+			}
+			union.Arms = append(union.Arms, out)
+		}
+		if trace.diagnostic != nil {
+			union.DiagnosticType = c.TypeToString(trace.diagnostic)
+			union.DiagnosticRule = trace.diagnosticRule
+		}
+		unions = append(unions, union)
+	}
+	return hits, capture.omitted, unions
 }
 
 func (c *Checker) typewakeRelationNode(node *ast.Node) *ast.Node {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -58,6 +59,14 @@ type typewakeCapture struct {
 	omitted int
 }
 
+func (c *Checker) TypewakeTypeAtLocation(node *ast.Node) *Type {
+	t := c.GetTypeAtLocation(node)
+	if t == nil || c.isErrorType(t) || t == c.unresolvedType {
+		return nil
+	}
+	return t
+}
+
 func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, []TypewakeEvent, int, func(uint64) []*ast.Diagnostic) {
 	capture := &typewakeCapture{events: []TypewakeEvent{}}
 	if explain {
@@ -67,10 +76,10 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, 
 	func() {
 		c.typewake = capture
 		defer func() { c.typewake = nil }()
-		t = c.GetTypeAtLocation(node)
+		t = c.TypewakeTypeAtLocation(node)
 	}()
 
-	if t == nil || c.isErrorType(t) || t == c.unresolvedType {
+	if t == nil {
 		return nil, capture.events, capture.omitted, nil
 	}
 
@@ -85,6 +94,22 @@ func (c *Checker) TypewakeTraceAtLocation(node *ast.Node, explain bool) (*Type, 
 			return nil
 		}
 		return messages
+	}
+}
+
+func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int) {
+	if c.TypewakeLimit == nil {
+		return
+	}
+	if tail != 0 {
+		c.TypewakeLimit(d, "tailIterations", uint32(tail))
+		return
+	}
+	if c.instantiationDepth == 100 {
+		c.TypewakeLimit(d, "instantiationDepth", c.instantiationDepth)
+	}
+	if c.instantiationCount >= 5_000_000 {
+		c.TypewakeLimit(d, "instantiationCount", c.instantiationCount)
 	}
 }
 
@@ -250,10 +275,26 @@ func typewakeType(t *Type, depth int) string {
 	return fmt.Sprintf("%s#%d", t.flags, t.id)
 }
 
+type TypewakeCovariantMerge struct {
+	Rule   string `json:"rule"`
+	Result string `json:"result"`
+}
+
+type TypewakeCandidateOrigin struct {
+	Type     string `json:"type"`
+	UnionArm string `json:"unionArm,omitempty"`
+	Depth    int    `json:"depth"`
+}
+
 type TypewakeCallBinding struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	Origin string `json:"origin,omitempty"`
+	CovariantMerge          *TypewakeCovariantMerge   `json:"covariantMerge,omitempty"`
+	Name                    string                    `json:"name"`
+	Type                    string                    `json:"type"`
+	Origin                  string                    `json:"origin,omitempty"`
+	CovariantCandidates     []string                  `json:"covariantCandidates,omitempty"`
+	ContravariantCandidates []string                  `json:"contravariantCandidates,omitempty"`
+	CovariantOrigins        []TypewakeCandidateOrigin `json:"covariantOrigins,omitempty"`
+	OmittedCandidates       int                       `json:"omittedCandidates,omitzero"`
 }
 
 type TypewakeRejectedArgument struct {
@@ -282,17 +323,50 @@ type typewakeCallAttempt struct {
 	inferenceSource *Type
 }
 
+type typewakeCovariantMerge struct {
+	rule   string
+	result *Type
+}
+
 type typewakeCallCapture struct {
-	node          *ast.Node
-	attempts      map[*Signature]typewakeCallAttempt
-	returnSources map[*InferenceContext]*Type
-	rejections    []typewakeRejectedArgument
+	inferenceScope  *InferenceContext
+	covariantMerges map[*InferenceInfo]typewakeCovariantMerge
+	covariantArms   map[*InferenceInfo]map[*Type]*Type
+	node            *ast.Node
+	attempts        map[*Signature]typewakeCallAttempt
+	returnSources   map[*InferenceContext]*Type
+	rejections      []typewakeRejectedArgument
 }
 
 type typewakeCallBinding struct {
-	name   string
-	value  *Type
-	origin string
+	covariantMerge           typewakeCovariantMerge
+	name                     string
+	value                    *Type
+	origin                   string
+	covariant, contravariant []*Type
+	covarianceOrigins        []typewakeCandidateOrigin
+	omitted                  int
+}
+
+type typewakeCandidateOrigin struct {
+	arm   *Type
+	depth int
+}
+
+func (capture *typewakeCallCapture) recordCovariantArm(info *InferenceInfo, candidate, arm *Type) {
+	arms := capture.covariantArms[info]
+	if arm == nil {
+		delete(arms, candidate)
+		return
+	}
+	if arms == nil {
+		if capture.covariantArms == nil {
+			capture.covariantArms = make(map[*InferenceInfo]map[*Type]*Type)
+		}
+		arms = make(map[*Type]*Type)
+		capture.covariantArms[info] = arms
+	}
+	arms[candidate] = arm
 }
 
 type typewakeRejectedArgument struct {
@@ -306,18 +380,36 @@ type typewakeRejectedArgument struct {
 func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inference *InferenceContext, args []*Type) {
 	bindings := make([]typewakeCallBinding, len(candidate.typeParameters))
 	for i, param := range candidate.typeParameters {
-		origin := ""
+		binding := &bindings[i]
+		binding.name = ast.SymbolName(param.symbol)
+		binding.value = args[i]
 		if inference == nil {
 			if i < len(capture.node.TypeArguments()) {
-				origin = "explicit"
+				binding.origin = "explicit"
 			}
 		} else {
 			info := inference.inferences[i]
 			if hasInferenceCandidates(info) && info.priority&InferencePriorityReturnType != 0 {
-				origin = "contextual-return"
+				binding.origin = "contextual-return"
 			}
+			binding.covariantMerge = capture.covariantMerges[info]
+			// Snapshot this attempt before the checker can reuse its candidate slices.
+			const limit = 8
+			binding.covariant = slices.Clone(info.candidates[:min(len(info.candidates), limit)])
+			binding.contravariant = slices.Clone(info.contraCandidates[:min(len(info.contraCandidates), limit)])
+			if arms := capture.covariantArms[info]; len(binding.covariant) > 1 && len(arms) > 0 {
+				for _, candidate := range binding.covariant {
+					if arms[candidate] != nil {
+						binding.covarianceOrigins = make([]typewakeCandidateOrigin, len(binding.covariant))
+						for j, retained := range binding.covariant {
+							binding.covarianceOrigins[j] = typewakeCandidateOrigin{arms[retained], info.candidateDepths[j]}
+						}
+						break
+					}
+				}
+			}
+			binding.omitted = len(info.candidates) + len(info.contraCandidates) - len(binding.covariant) - len(binding.contravariant)
 		}
-		bindings[i] = typewakeCallBinding{ast.SymbolName(param.symbol), args[i], origin}
 	}
 	capture.attempts[instance] = typewakeCallAttempt{bindings, capture.returnSources[inference]}
 }
@@ -328,13 +420,41 @@ func (capture *typewakeCallCapture) reject(signature *Signature, node *ast.Node,
 	})
 }
 
+func (c *Checker) typewakeCallBindings(bindings []typewakeCallBinding) []TypewakeCallBinding {
+	var result []TypewakeCallBinding
+	for _, b := range bindings {
+		binding := TypewakeCallBinding{Name: b.name, Type: c.TypeToString(b.value), Origin: b.origin, OmittedCandidates: b.omitted}
+		if b.covariantMerge.result != nil {
+			binding.CovariantMerge = &TypewakeCovariantMerge{Rule: b.covariantMerge.rule, Result: c.TypeToString(b.covariantMerge.result)}
+		}
+		for i, t := range b.covariant {
+			candidate := c.TypeToString(t)
+			binding.CovariantCandidates = append(binding.CovariantCandidates, candidate)
+			if i < len(b.covarianceOrigins) {
+				origin := b.covarianceOrigins[i]
+				item := TypewakeCandidateOrigin{Type: candidate, Depth: origin.depth}
+				if origin.arm != nil {
+					item.UnionArm = c.TypeToString(origin.arm)
+				}
+				binding.CovariantOrigins = append(binding.CovariantOrigins, item)
+			}
+		}
+		for _, t := range b.contravariant {
+			binding.ContravariantCandidates = append(binding.ContravariantCandidates, c.TypeToString(t))
+		}
+		result = append(result, binding)
+	}
+	return result
+}
+
 func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (TypewakeCall, *ast.Node, []*ast.Diagnostic) {
 	file := ast.GetSourceFileOfNode(call)
 	var diagnostics []*ast.Diagnostic
 	capture := &typewakeCallCapture{
-		node:          call,
-		attempts:      make(map[*Signature]typewakeCallAttempt),
-		returnSources: make(map[*InferenceContext]*Type),
+		node:            call,
+		attempts:        make(map[*Signature]typewakeCallAttempt),
+		returnSources:   make(map[*InferenceContext]*Type),
+		covariantMerges: make(map[*InferenceInfo]typewakeCovariantMerge),
 	}
 	func() {
 		c.typewakeCall = capture
@@ -353,9 +473,7 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 	if attempt.inferenceSource != nil {
 		out.InferenceSource = c.TypeToString(attempt.inferenceSource)
 	}
-	for _, binding := range attempt.bindings {
-		out.Bindings = append(out.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
-	}
+	out.Bindings = c.typewakeCallBindings(attempt.bindings)
 
 	enclosing := call.Parent
 	for enclosing != nil && !ast.IsFunctionLike(enclosing) {
@@ -371,9 +489,7 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, call *ast.Node) (Typewa
 			Line: line + 1, Column: int(column) + 1, Index: item.index + 1, Argument: scanner.GetTextOfNode(item.node),
 			Actual: c.TypeToString(item.actual), Expected: c.TypeToString(item.expected), Relation: item.phase,
 		}
-		for _, binding := range item.bindings {
-			rejected.Bindings = append(rejected.Bindings, TypewakeCallBinding{binding.name, c.TypeToString(binding.value), binding.origin})
-		}
+		rejected.Bindings = c.typewakeCallBindings(item.bindings)
 		if item.phase != "" {
 			out.CandidateMismatches = append(out.CandidateMismatches, rejected)
 		} else {

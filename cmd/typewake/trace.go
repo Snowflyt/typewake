@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/astnav"
@@ -32,9 +33,11 @@ func printTypewakeHelp() {
 	fmt.Println()
 	fmt.Println("Usage: typewake COMMAND FILE:LINE:COLUMN [options]")
 	fmt.Println("  trace     conditional type evaluation at a type reference")
+	fmt.Println("    trace FILE:LINE:COLUMN --check  explain TS2589 limits in the project check")
 	fmt.Println("  call      inference and rejected arguments at a call site")
-	fmt.Println("  relation  reused type comparisons across distinct pairs on a line")
+	fmt.Println("  relation  union comparisons and reused type comparisons on a line")
 	fmt.Println("  flow      type narrowing at a variable reference")
+	fmt.Println("       typewake tsc [options]  run the bundled TypeScript compiler")
 	fmt.Println("       typewake --version")
 	fmt.Println()
 	fmt.Println("Run a command with --help for its options.")
@@ -43,19 +46,20 @@ func printTypewakeHelp() {
 func runTypewakeTrace(args []string, command string) int {
 	var project, aliases, find string
 	var whyID uint64
-	var outputJSON, interactive bool
+	var outputJSON, interactive, check bool
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "Usage: typewake %s FILE:LINE:COLUMN [options]\n", command)
 		fmt.Fprintln(flags.Output(), "Line and column are 1-based; columns count UTF-16 code units.")
 		if command == "flow" {
-			fmt.Fprintln(flags.Output(), "Point at a variable use: in value.name, select value.")
+			fmt.Fprintln(flags.Output(), "Point at a variable's declaration name or a use. In value.name, select value.")
 		}
 		flags.PrintDefaults()
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
 	if command == "trace" {
+		flags.BoolVar(&check, "check", false, "check the project for TS2589 at the compiler's reported location or a type reference")
 		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 		flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
 		flags.Func("why", "explain a recorded step by number", func(value string) error {
@@ -95,6 +99,10 @@ func runTypewakeTrace(args []string, command string) int {
 	if modes > 1 {
 		return typewakeUsageError("choose one of --match, --find, --json, --interactive, or --why (with optional --json)")
 	}
+	if check && (aliases != "" || find != "" || whyID != 0 || interactive) {
+		return typewakeUsageError("--check takes only --project and --json")
+	}
+
 	// Split from the right so a Windows drive letter stays part of the path.
 	location, colText, ok := strings.CutLast(flags.Arg(0), ":")
 	fileName, lineText, found := strings.CutLast(location, ":")
@@ -161,12 +169,34 @@ func runTypewakeTrace(args []string, command string) int {
 		defer release()
 		return printTypewakeCall(c, file, node, outputJSON)
 	}
-	for node != nil && !ast.IsTypeReferenceNode(node) {
-		node = node.Parent
+	ref := ast.FindAncestorKind(node, ast.KindTypeReference)
+	if ref != nil && (position < scanner.GetTokenPosOfNode(ref, file, false) || position >= ref.End()) {
+		ref = nil
 	}
-	if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+	if check {
+		// Do not warm project-order caches with a single-reference type query.
+		checked := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+		start := position
+		if ref != nil {
+			node = ref
+			start = scanner.GetTokenPosOfNode(ref, file, false)
+		}
+		limits := typewakeCheckedLimits(checked, checked.GetSourceFile(fileName), position, ref)
+		result := ""
+		if node != nil && (ast.IsExpression(node) || ast.IsTypeNode(node)) {
+			c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
+			defer release()
+			if t := c.TypewakeTypeAtLocation(node); t != nil {
+				result = c.TypeToString(t)
+			}
+		}
+		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
+		return printTypewakeCheckedTrace(file.FileName(), line+1, int(col)+1, limits, result, outputJSON)
+	}
+	if ref == nil {
 		return typewakeUsageError("no type reference at that position")
 	}
+	node = ref
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 	defer release()
@@ -235,6 +265,99 @@ func runTypewakeTrace(args []string, command string) int {
 		return replayTypewakeTrace(events, omitted, why)
 	}
 	printTypewakeEvents(events, aliases, find, omitted)
+	return 0
+}
+
+type typewakeLimit struct {
+	Code   int32  `json:"code"`
+	Line   int    `json:"line"`
+	Column int    `json:"column"`
+	Guard  string `json:"guard"`
+	Value  uint32 `json:"value"`
+}
+
+func typewakeCheckedLimits(program *compiler.Program, file *ast.SourceFile, position int, ref *ast.Node) []typewakeLimit {
+	type span struct{ start, end int }
+	type hit struct {
+		span
+		guard string
+	}
+	observed := make(map[hit]uint32)
+	// A variable assignment can report on the binding rather than its annotation.
+	// Match only that name, never the whole declaration, initializer, or source line.
+	var name *ast.Node
+	if ref != nil && ref.Parent != nil && ast.IsVariableDeclaration(ref.Parent) && ref.Parent.Type() == ref {
+		name = ref.Parent.Name()
+	}
+	matches := func(d *ast.Diagnostic) bool {
+		if d.File() != file {
+			return false
+		}
+		if d.Pos() == position || d.Pos() < position && position < d.End() {
+			return true
+		}
+		if ref != nil && scanner.GetTokenPosOfNode(ref, file, false) <= d.Pos() && d.End() <= ref.End() {
+			return true
+		}
+		return name != nil && scanner.GetTokenPosOfNode(name, file, false) == d.Pos() && name.End() == d.End()
+	}
+	var mu sync.Mutex
+	program.ForEachCheckerParallel(func(_ int, c *checker.Checker) {
+		c.TypewakeLimit = func(d *ast.Diagnostic, guard string, value uint32) {
+			if !matches(d) {
+				return
+			}
+			mu.Lock()
+			observed[hit{span{d.Pos(), d.End()}, guard}] = value
+			mu.Unlock()
+		}
+	})
+
+	var limits []typewakeLimit
+	for _, d := range program.GetSemanticDiagnostics(context.Background(), nil) {
+		if d.Code() != 2589 || !matches(d) {
+			continue
+		}
+		// A speculative or directive-suppressed guard is not an emitted diagnostic.
+		for _, guard := range []string{"instantiationDepth", "instantiationCount", "tailIterations"} {
+			if value, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
+				line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, d.Pos())
+				limits = append(limits, typewakeLimit{d.Code(), line + 1, int(col) + 1, guard, value})
+			}
+		}
+	}
+	return limits
+}
+
+func printTypewakeCheckedTrace(file string, line, column int, limits []typewakeLimit, result string, outputJSON bool) int {
+	if outputJSON {
+		out := struct {
+			SchemaVersion     int             `json:"schemaVersion"`
+			TypewakeVersion   string          `json:"typewakeVersion"`
+			TypeScriptVersion string          `json:"typescriptVersion"`
+			File              string          `json:"file"`
+			Line              int             `json:"line"`
+			Column            int             `json:"column"`
+			CheckedLimits     []typewakeLimit `json:"checkedLimits"`
+			IsolatedResult    string          `json:"isolatedResult,omitempty"`
+		}{1, typewakeVersion, typewakeCompilerVersion, file, line, column, limits, result}
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+
+	if len(limits) == 0 {
+		fmt.Println("No TS2589 at the selected location in the project check.")
+	}
+	for _, limit := range limits {
+		fmt.Printf("TS2589 at %d:%d: %s reached %d\n", limit.Line, limit.Column, limit.Guard, limit.Value)
+	}
+	if result == "" {
+		result = "(unresolved)"
+	}
+	fmt.Printf("Isolated result: %s\n", result)
 	return 0
 }
 
@@ -683,6 +806,10 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 					break
 				}
 				if ancestor == enclosing {
+					name := ast.GetNameOfDeclaration(enclosing)
+					if name != nil && diagnostic.Pos() == scanner.GetTokenPosOfNode(name, file, false) {
+						enclosingDetails = append(enclosingDetails, diagnostic)
+					}
 					break
 				}
 			}
@@ -719,11 +846,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("  return inference from: %s\n", call.InferenceSource)
 	}
 	for _, binding := range call.Bindings {
-		if binding.Origin == "" {
-			fmt.Printf("  %s = %s\n", binding.Name, binding.Type)
-		} else {
-			fmt.Printf("  %s = %s (%s)\n", binding.Name, binding.Type, binding.Origin)
-		}
+		printTypewakeCallBinding("  ", binding)
 	}
 	fmt.Printf("  call returns: %s\n", call.ReturnType)
 	if call.EnclosingReturn != "" {
@@ -741,11 +864,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	for _, item := range call.Rejected {
 		fmt.Printf("  argument %d at %d:%d: %s\n", item.Index, item.Line, item.Column, item.Argument)
 		for _, arg := range item.Bindings {
-			if arg.Origin == "" {
-				fmt.Printf("    %s = %s\n", arg.Name, arg.Type)
-			} else {
-				fmt.Printf("    %s = %s (%s)\n", arg.Name, arg.Type, arg.Origin)
-			}
+			printTypewakeCallBinding("    ", arg)
 		}
 		fmt.Printf("    actual:   %s\n    expected: %s\n", item.Actual, item.Expected)
 	}
@@ -755,24 +874,80 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	return 0
 }
 
+func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
+	fmt.Printf("%s%s = %s", indent, b.Name, b.Type)
+	if b.Origin != "" {
+		fmt.Printf(" (%s)", b.Origin)
+	}
+	fmt.Println()
+
+	if len(b.CovariantCandidates) == 1 && b.CovariantCandidates[0] == b.Type && len(b.ContravariantCandidates) == 0 {
+		return
+	}
+	if len(b.CovariantOrigins) != 0 {
+		fmt.Printf("%s  covariant candidates (deeper matches first):\n", indent)
+		for _, candidate := range b.CovariantOrigins {
+			fmt.Printf("%s    %s", indent, candidate.Type)
+			if candidate.UnionArm != "" {
+				fmt.Printf(" ← %s", candidate.UnionArm)
+			}
+			fmt.Printf(" (depth %d)\n", candidate.Depth)
+		}
+	} else if len(b.CovariantCandidates) != 0 {
+		fmt.Printf("%s  covariant candidates: %s\n", indent, strings.Join(b.CovariantCandidates, "; "))
+	}
+	if len(b.ContravariantCandidates) != 0 {
+		fmt.Printf("%s  contravariant candidates: %s\n", indent, strings.Join(b.ContravariantCandidates, "; "))
+	}
+	if b.CovariantMerge != nil {
+		detail := b.CovariantMerge.Rule
+		if detail == "subtype-scan" {
+			detail = "subtype scan: keeps the earlier type unless a later one is its supertype"
+		}
+		fmt.Printf("%s  covariant merge (%s): %s\n", indent, detail, b.CovariantMerge.Result)
+	}
+	if b.OmittedCandidates != 0 {
+		fmt.Printf("%s  %d more candidates omitted\n", indent, b.OmittedCandidates)
+	}
+}
+
 func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, outputJSON bool) int {
-	hits, omitted := c.TypewakeRelationAtLine(context.Background(), file, line)
+	hits, omitted, unions := c.TypewakeRelationAtLine(context.Background(), file, line)
 	if outputJSON {
 		out := struct {
-			SchemaVersion int                           `json:"schemaVersion"`
-			File          string                        `json:"file"`
-			Line          int                           `json:"line"`
-			Hits          []checker.TypewakeRelationHit `json:"hits"`
-			Omitted       int                           `json:"omitted"`
-		}{1, file.FileName(), line + 1, hits, omitted}
+			SchemaVersion int                               `json:"schemaVersion"`
+			File          string                            `json:"file"`
+			Line          int                               `json:"line"`
+			Hits          []checker.TypewakeRelationHit     `json:"hits"`
+			Omitted       int                               `json:"omitted"`
+			Unions        []checker.TypewakeUnionComparison `json:"unions,omitempty"`
+		}{1, file.FileName(), line + 1, hits, omitted, unions}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
 		}
 		return 0
 	}
-	if len(hits) == 0 {
-		fmt.Printf("No cross-pair relation cache hit recorded on line %d.\n", line+1)
+	if len(hits) == 0 && len(unions) == 0 {
+		fmt.Printf("No union comparison or cross-pair cache hit recorded on line %d.\n", line+1)
+	}
+	for _, union := range unions {
+		fmt.Printf("%d:%d assignability %s: %s → %s\n", union.At.Line, union.At.Column, union.Outcome, union.At.Source, union.At.Target)
+		for _, arm := range union.Arms {
+			fmt.Printf("  %s: %s (%s)\n", arm.Outcome, arm.Type, arm.Phase)
+			if witness := arm.Rejection; witness != nil {
+				fmt.Printf("    observed rejection: %s\n", strings.Join(witness.Path, "."))
+				if witness.Source != "" {
+					fmt.Printf("      %s → %s\n", witness.Source, witness.Target)
+				}
+			}
+		}
+		if union.OmittedArms != 0 {
+			fmt.Printf("  %d more arm comparisons omitted\n", union.OmittedArms)
+		}
+		if union.DiagnosticType != "" {
+			fmt.Printf("  reported arm (%s): %s\n", union.DiagnosticRule, union.DiagnosticType)
+		}
 	}
 	for _, hit := range hits {
 		outcome := "rejected"
@@ -822,7 +997,25 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("%d:%d %s ", s.Line, s.Column, s.Kind)
 		switch s.Kind {
 		case "conditional":
-			fmt.Printf("(%s): true %s, false %s → %s\n", s.Condition, s.WhenTrue, s.WhenFalse, s.Result)
+			fmt.Printf("(%s): true %s", s.Condition, s.WhenTrue)
+			if s.WhenTrueOrigin != "" {
+				fmt.Printf(" (%s)", s.WhenTrueOrigin)
+			}
+			fmt.Printf(", false %s", s.WhenFalse)
+			if s.WhenFalseOrigin != "" {
+				fmt.Printf(" (%s)", s.WhenFalseOrigin)
+			}
+			fmt.Printf(" → %s", s.Result)
+			if s.RetainedArm != "" {
+				fmt.Printf(" (retained %s arm's type)", s.RetainedArm)
+			}
+			fmt.Println()
+		case "inferred-initializer":
+			fmt.Printf("inferred %s", s.Result)
+			if s.InitializerOrigin != "" {
+				fmt.Printf(" (%s)", s.InitializerOrigin)
+			}
+			fmt.Println()
 		case "assignment":
 			fmt.Printf("declared %s, assigned %s → %s\n", s.Declared, s.Assigned, s.Result)
 		default:

@@ -364,9 +364,12 @@ void test("shows typewake help and the pinned compiler version", () => {
   assert.equal(help.status, 0);
   assert.match(help.stdout, /typewake COMMAND FILE:LINE:COLUMN/);
   assert.match(help.stdout, /flow\s+type narrowing at a variable reference/);
+  assert.match(help.stdout, /trace FILE:LINE:COLUMN --check\s+explain TS2589/);
+  assert.match(help.stdout, /typewake tsc \[options\]\s+run the bundled TypeScript compiler/);
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
+  assert.match(traceHelp.stdout, /-check\s+check the project for TS2589/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
   assert.equal(version.stdout.trim(), "typewake 0.1.0 (TypeScript 7.0.2)");
@@ -522,7 +525,7 @@ void test("records the argument and inferred binding from the rejected attempt",
   assert.equal(rejection.index, 2);
   assert.equal(rejection.actual, "{ value: number; }");
   assert.equal(rejection.expected, "undefined");
-  assert.deepEqual(
+  assert.partialDeepStrictEqual(
     rejection.bindings?.find(({ name }) => name === "T"),
     {
       name: "T",
@@ -586,13 +589,12 @@ void test("explains contextual return inference even when no argument was reject
   assert.match(bad.inferenceSource ?? "", /NoInfer<R>/);
   assert.match(bad.returnType, /NoInfer<R>/);
   assert.equal(bad.enclosingReturn, bad.returnType);
-  assert.deepEqual(bad.bindings, [
-    {
-      name: "T",
-      type: "number | NoInfer<R>",
-      origin: "contextual-return",
-    },
-  ]);
+  assert.equal(bad.bindings?.length, 1);
+  assert.partialDeepStrictEqual(bad.bindings[0], {
+    name: "T",
+    type: "number | NoInfer<R>",
+    origin: "contextual-return",
+  });
   assert.deepEqual(bad.rejected, []);
   assert.deepEqual(
     bad.diagnostics.map(({ code }) => code),
@@ -611,6 +613,53 @@ void test("explains contextual return inference even when no argument was reject
   assert.equal(explicit.returnType, "Promise<number>");
   assert.deepEqual(explicit.bindings, [{ name: "T", type: "number", origin: "explicit" }]);
   assert.equal(explicit.enclosingDiagnostics, undefined);
+});
+
+void test("distinguishes retained inference candidates from the resolved binding", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-candidates-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(
+    join(dir, "case.ts"),
+    [
+      "declare function join<const T>(x: T, y: T): T;",
+      "join(0, 1);",
+      "join<number>(0, 1);",
+      "declare function accept<T>(callback: (x: T) => void): T;",
+      "accept((x: string) => {});",
+      "declare function collect<const T>(...values: T[]): T;",
+      "collect(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);",
+    ].join("\n"),
+  );
+  function binding(line: number) {
+    const run = spawnSync(typewake, ["call", `case.ts:${String(line)}:1`, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const { bindings } = JSON.parse(run.stdout) as {
+      bindings: {
+        name: string;
+        type: string;
+        covariantCandidates?: string[];
+        contravariantCandidates?: string[];
+        omittedCandidates?: number;
+      }[];
+    };
+    assert.equal(bindings.length, 1);
+    return bindings[0];
+  }
+
+  const joined = binding(2);
+  assert.deepEqual(new Set(joined.type.split(" | ")), new Set(["0", "1"]));
+  assert.deepEqual(new Set(joined.covariantCandidates), new Set(["0", "1"]));
+  assert.equal(joined.contravariantCandidates, undefined);
+  assert.deepEqual(binding(3), { name: "T", type: "number", origin: "explicit" });
+  assert.deepEqual(binding(5).contravariantCandidates, ["string"]);
+  const many = binding(7);
+  assert.equal(many.covariantCandidates?.length, 8);
+  assert.equal(many.omittedCandidates, 2);
 });
 
 void test("keeps stock diagnostics for contextual call returns", () => {
@@ -824,6 +873,99 @@ void test("flow reports the conditional result before the assignment and guard",
   );
 });
 
+void test("flow distinguishes inferred empty object origins by declaration identity", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-flow-inferred-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const file = join(dir, "inferred.ts");
+  const lines = [
+    "declare const input: unknown;",
+    "declare const condition: boolean;",
+    "if (input) {",
+    "  const left = condition ? {} : input;",
+    "  const right = condition ? input : {};",
+    "  const fromLeft: Record<string, number> = left;",
+    "  const fromRight: Record<string, number> = right;",
+    "  const literal = {};",
+    "  const fromLiteral: Record<string, number> = literal;",
+    "  {",
+    "    const left: {} = {};",
+    "    void left;",
+    "  }",
+    "}",
+  ];
+  writeFileSync(file, lines.join("\n") + "\n");
+  const native = compile(stock, ["--noEmit", file]);
+  const patched = compile(typewake, ["--noEmit", file]);
+  assert.equal(native.status, 1);
+  assert.deepEqual(
+    [patched.status, patched.stdout, patched.stderr],
+    [native.status, native.stdout, native.stderr],
+  );
+  assert.deepEqual(
+    [...native.stdout.matchAll(/inferred\.ts\((\d+),\d+\): error TS2322/g)].map(
+      (match) => match[1],
+    ),
+    ["6", "7"],
+  );
+
+  function flow(line: number, name: string) {
+    const column = lines[line - 1].indexOf(name) + 1;
+    const run = spawnSync(
+      typewake,
+      ["flow", file + ":" + String(line) + ":" + String(column), "--json"],
+      {
+        cwd: dir,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(run.status, 0, run.stderr);
+    return (
+      JSON.parse(run.stdout) as {
+        steps: {
+          kind: string;
+          line: number;
+          result: string;
+          whenTrue?: string;
+          whenFalse?: string;
+          whenTrueOrigin?: string;
+          whenFalseOrigin?: string;
+          retainedArm?: string;
+          initializerOrigin?: string;
+        }[];
+      }
+    ).steps;
+  }
+
+  const implicit = "implicit empty object from narrowing unknown";
+  for (const [line, name, fromUse, kept] of [
+    [4, "left", 6, "false"],
+    [5, "right", 7, "true"],
+  ] as const) {
+    const steps = flow(line, name);
+    assert.deepEqual(flow(fromUse, name), steps);
+    assert.deepEqual(
+      steps.map(({ kind, result }) => [kind, result]),
+      [["conditional", "{}"]],
+    );
+    const [conditional] = steps;
+    assert.equal(conditional.whenTrue, "{}");
+    assert.equal(conditional.whenFalse, "{}");
+    assert.equal(conditional.whenTrueOrigin, kept === "true" ? implicit : "object literal");
+    assert.equal(conditional.whenFalseOrigin, kept === "false" ? implicit : "object literal");
+    assert.equal(conditional.retainedArm, kept);
+  }
+  const literal = flow(8, "literal");
+  assert.deepEqual(flow(9, "literal"), literal);
+  assert.deepEqual(
+    literal.map(({ kind, result, initializerOrigin }) => [kind, result, initializerOrigin]),
+    [["inferred-initializer", "{}", "object literal"]],
+  );
+  assert.deepEqual(flow(11, "left"), []);
+  assert.deepEqual(flow(12, "left"), []);
+});
+
 void test("flow instrumentation preserves stock diagnostics", () => {
   const patched = compile(typewake, ["--noEmit", "flow.ts"]);
   const plain = compile(stock, ["--noEmit", "flow.ts"]);
@@ -831,4 +973,465 @@ void test("flow instrumentation preserves stock diagnostics", () => {
   assert.equal(patched.status, plain.status);
   assert.equal(patched.stdout, plain.stdout);
   assert.equal(patched.stderr, plain.stderr);
+});
+
+void test("checks project recursion limits without warming them with the isolated trace", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-limits-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const head =
+    'type Head<S extends string> = S extends `${infer C}${infer R}` ? `${C}${Head<R>}` : "";';
+  const tail = 'type Tail<S extends string> = S extends `${infer C}${infer R}` ? Tail<R> : "";';
+  const eq = "type Eq<A,B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;";
+  const assertType = "type Assert<T extends true> = T;";
+  const inputs = [
+    ["Head", 48, undefined, undefined],
+    ["Head", 49, "instantiationDepth", 100],
+    ["Tail", 999, undefined, undefined],
+    ["Tail", 1000, "tailIterations", 1000],
+  ] as const;
+
+  function check(file: string, line: number, col: number) {
+    const run = spawnSync(
+      typewake,
+      ["trace", `${file}:${String(line)}:${String(col)}`, "--check", "--json"],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    );
+    assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+    assert.ok(Buffer.byteLength(run.stdout) < 1024, "checked JSON should fit on one short line");
+    assert.doesNotMatch(run.stdout, /"(?:events|omitted)":/);
+    return JSON.parse(run.stdout) as {
+      checkedLimits: { code: number; line: number; column: number; guard: string; value: number }[];
+      isolatedResult?: string;
+    };
+  }
+
+  function configure(files: string[]) {
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { noEmit: true, strict: true, skipLibCheck: true, checkers: 1 },
+        files,
+      }),
+    );
+  }
+
+  function stockCheck() {
+    const run = spawnSync(stock, ["-p", ".", "--pretty", "false"], { cwd: dir, encoding: "utf8" });
+    if (run.error) throw run.error;
+    return run;
+  }
+
+  configure(["case.ts"]);
+  for (const [alias, count, guard, value] of inputs) {
+    const str = "a".repeat(count);
+    const expected = alias === "Head" ? str : "";
+    const source = `type Result = Assert<Eq<${alias}<"${str}">, "${expected}">>;`;
+    const col = source.indexOf(alias) + 1;
+    const lines = [alias === "Head" ? head : tail, eq, assertType, source];
+    writeFileSync(join(dir, "case.ts"), lines.join("\n"));
+    const native = stockCheck();
+    assert.equal(native.status, guard ? 1 : 0, native.stdout);
+    const trace = check("case.ts", 4, col);
+    if (guard) {
+      assert.match(native.stdout, /TS2589/);
+      assert.deepEqual(trace.checkedLimits, [{ code: 2589, line: 4, column: col, guard, value }]);
+    } else {
+      assert.deepEqual(trace.checkedLimits, []);
+    }
+    assert.equal(
+      trace.isolatedResult,
+      alias === "Tail" && guard ? undefined : JSON.stringify(expected),
+    );
+
+    if (alias === "Tail" && !guard) {
+      const full = spawnSync(typewake, ["trace", "case.ts:4:25", "--json"], {
+        cwd: dir,
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      assert.equal(full.status, 0, full.error?.message ?? full.stderr);
+      assert.ok(Buffer.byteLength(full.stdout) > 100_000);
+      assert.ok((JSON.parse(full.stdout) as UseSiteTrace).events.length >= 1000);
+    }
+    if (alias === "Tail" && guard) {
+      lines.splice(3, 0, "// @ts-expect-error");
+      writeFileSync(join(dir, "case.ts"), lines.join("\n"));
+      assert.equal(stockCheck().status, 0);
+      const suppressed = check("case.ts", 5, col);
+      assert.deepEqual(suppressed.checkedLimits, []);
+      assert.equal(suppressed.isolatedResult, undefined);
+    }
+
+    if (alias === "Head" && guard) {
+      lines[3] = 'type Fine = Head<"">; ' + source;
+      writeFileSync(join(dir, "case.ts"), lines.join("\n"));
+      assert.deepEqual(check("case.ts", 4, 13).checkedLimits, []);
+      lines.splice(3, 0, "// @ts-expect-error");
+      writeFileSync(join(dir, "case.ts"), lines.join("\n"));
+      assert.equal(stockCheck().status, 0);
+      assert.deepEqual(check("case.ts", 5, lines[4].lastIndexOf("Head") + 1).checkedLimits, []);
+    }
+  }
+
+  const split =
+    'type Split<S extends string, A extends string = ""> = S extends `a${infer R}` ? Split<R,`${A}0`> | Split<R,`${A}1`> : 0;';
+  for (const size of [18, 19]) {
+    writeFileSync(join(dir, "case.ts"), split + `\ntype Count = Split<"${"a".repeat(size)}">;`);
+    const native = stockCheck();
+    assert.equal(native.status, size === 18 ? 0 : 1, native.stdout);
+    if (size === 19) {
+      assert.match(native.stdout, /TS2589/);
+      const run = spawnSync(typewake, ["trace", "case.ts:2:14", "--check"], {
+        cwd: dir,
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(
+        run.stdout,
+        /^TS2589 at 2:14: instantiationCount reached 5000000\nIsolated result: \(unresolved\)\n$/,
+      );
+    }
+  }
+
+  writeFileSync(join(dir, "case.ts"), "type Broken = Missing;");
+  const missing = spawnSync(typewake, ["trace", "case.ts:1:15", "--check"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(missing.status, 0);
+  assert.match(
+    missing.stdout,
+    /^No TS2589 at the selected location in the project check\.\nIsolated result: \(unresolved\)\n$/,
+  );
+  assert.equal(stockCheck().status, 1);
+
+  // Stock checks Box's lazy member during assignment and reports on q, not on Target.
+  const bindings = 'const fine: Target = { payload: "" }, q: Target = t;';
+  const initializer = `const x: Target = { payload: expand("${"b".repeat(120)}") };`;
+  writeFileSync(
+    join(dir, "case.ts"),
+    [
+      head,
+      "type Box<S extends string> = { payload: Head<S> };",
+      "type Target = { payload: string };",
+      `declare const t: Box<"${"a".repeat(120)}">;`,
+      bindings,
+      "declare function expand<S extends string>(s: S): Head<S>;",
+      initializer,
+    ].join("\n"),
+  );
+  const native = stockCheck();
+  assert.equal(native.status, 1);
+  const q = bindings.indexOf("q:") + 1;
+  const call = initializer.indexOf("expand") + 1;
+  for (const [line, column] of [
+    [5, q],
+    [7, call],
+  ] as const) {
+    assert.ok(native.stdout.includes(`case.ts(${String(line)},${String(column)}): error TS2589`));
+    assert.deepEqual(check("case.ts", line, column).checkedLimits, [
+      { code: 2589, line, column, guard: "instantiationDepth", value: 100 },
+    ]);
+  }
+  assert.deepEqual(check("case.ts", 5, bindings.lastIndexOf("Target") + 1).checkedLimits, [
+    { code: 2589, line: 5, column: q, guard: "instantiationDepth", value: 100 },
+  ]);
+  assert.deepEqual(check("case.ts", 5, bindings.indexOf("Target") + 1).checkedLimits, []);
+  assert.deepEqual(check("case.ts", 7, initializer.indexOf("Target") + 1).checkedLimits, []);
+  const plain = spawnSync(typewake, ["trace", `case.ts:5:${String(q)}`], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(plain.status, 2);
+  assert.match(plain.stderr, /no type reference/);
+
+  // The project can prime Head<48 chars> from an earlier file before checking the 49-char use.
+  writeFileSync(join(dir, "defs.ts"), "export " + head);
+  for (const [file, n] of [
+    ["warm", 48],
+    ["use", 49],
+  ] as const) {
+    const str = "a".repeat(n);
+    writeFileSync(
+      join(dir, file + ".ts"),
+      [
+        'import type { Head } from "./defs.ts";',
+        eq,
+        assertType,
+        `type R = Assert<Eq<Head<"${str}">, "${str}">>;`,
+      ].join("\n"),
+    );
+  }
+  for (const [first, second, errors] of [
+    ["use.ts", "warm.ts", 1],
+    ["warm.ts", "use.ts", 0],
+  ] as const) {
+    configure(["defs.ts", first, second]);
+    assert.equal(stockCheck().status, errors);
+    assert.equal(check("use.ts", 4, 20).checkedLimits.length, errors);
+  }
+});
+
+void test("records how the checker merges covariant candidates", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-merge-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(
+    join(dir, "merge.ts"),
+    [
+      "interface Ref<T> { get value(): T }",
+      "type WithTuple<T> = Ref<T> & [WithTuple<T>, Record<string, true | undefined>];",
+      "type Row = { name: string };",
+      "declare const data: WithTuple<Row[]>;",
+      "declare function handler<T>(rows: Ref<T[]> | T[]): T;",
+      "handler(data);",
+      "handler<Row>(data);",
+      "interface Root { name: string }",
+      "interface Leaf extends Root { leaf: true }",
+      "declare const root: Root;",
+      "declare const leaf: Leaf;",
+      "declare function merge<T>(a: T, b: T): T;",
+      "merge(leaf, root);",
+      "declare function literal<const T>(a: T, b: T): T;",
+      "literal(0, 1);",
+    ].join("\n"),
+  );
+  function inspect(line: number) {
+    const run = spawnSync(typewake, ["call", `merge.ts:${String(line)}:1`, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const { bindings } = JSON.parse(run.stdout) as {
+      bindings: { type: string; covariantMerge?: { rule: string; result: string } }[];
+    };
+    assert.equal(bindings.length, 1);
+    return bindings[0];
+  }
+
+  const scanned = inspect(6);
+  assert.deepEqual(scanned.covariantMerge, { rule: "subtype-scan", result: scanned.type });
+  assert.match(scanned.type, /WithTuple<Row\[\]>/);
+  assert.equal(inspect(7).covariantMerge, undefined);
+  assert.deepEqual(inspect(13).covariantMerge, { rule: "strict-supertype", result: "Root" });
+  assert.deepEqual(inspect(15).covariantMerge, { rule: "same-base-literals", result: "0 | 1" });
+});
+
+void test("call includes diagnostics on its enclosing function name only", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-jsdoc-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "compare.js");
+  const config = join(dir, "tsconfig.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: { allowJs: true, checkJs: true, noEmit: true, strict: true },
+      files: ["compare.js"],
+    }),
+  );
+  writeFileSync(
+    input,
+    `/** @type {(value?: unknown, other?: unknown) => string | false} */
+const compare = function why(value, other) {
+  if (value === other) return "";
+  /** @type {string | false} */
+  let answer = "";
+  answer = why(value, other);
+  return answer;
+};
+
+/** @type {(value?: unknown, other?: unknown) => string | false} */
+const control = function whyNot(value, other) {
+  if (value === other) return "";
+  let answer = "";
+  answer = whyNot(value, other);
+  return answer;
+};
+`,
+  );
+
+  const stockRun = spawnSync(stock, ["-p", config], { cwd: dir, encoding: "utf8" });
+  const wakeRun = spawnSync(typewake, ["tsc", "-p", config], { cwd: dir, encoding: "utf8" });
+  assert.equal(stockRun.status, 1);
+  assert.match(stockRun.stdout, /compare\.js\(2,26\): error TS7023/);
+  assert.equal(wakeRun.status, stockRun.status);
+  assert.equal(wakeRun.stdout, stockRun.stdout);
+
+  for (const [line, codes] of [
+    [6, [7023]],
+    [14, []],
+  ] as const) {
+    const args = ["call", `${input}:${line}:12`, "--project", config];
+    const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const trace = JSON.parse(run.stdout) as {
+      diagnostics: { code: number }[];
+      enclosingDiagnostics?: { code: number }[];
+    };
+    assert.deepEqual(trace.diagnostics, []);
+    assert.deepEqual(trace.enclosingDiagnostics?.map(({ code }) => code) ?? [], codes);
+    const plain = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(plain.stdout.includes("implicitly has return type 'any'"), codes.length > 0);
+  }
+});
+
+void test("call reports why a union-arm candidate ranks ahead of another", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-inference-arms-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const source = `interface Ref<Get, Set = Get> { get value(): Get; set value(value: Set); }
+type WithTuple<T, K extends PropertyKey = string> =
+  Ref<T> & [WithTuple<T, K>, Record<K, true | undefined>];
+type Row = { name: string };
+declare const data: WithTuple<Row[]>;
+type Target<T> = Ref<T[]> | T[];
+declare function handler<T>(rows: Target<T>): (arg: { data?: T }) => void;
+export const inferred = handler(data);
+export const explicit = handler<Row>(data);
+inferred({ data: { name: "example" } });
+explicit({ data: { name: "example" } });
+`;
+  const first = "Record<string, true | undefined> | WithTuple<Row[], string>";
+  for (const [name, fixture] of [
+    ["original", source],
+    ["reversed", source.replace("Ref<T[]> | T[]", "T[] | Ref<T[]>")],
+  ]) {
+    const input = join(dir, name + ".ts");
+    writeFileSync(input, fixture);
+    const args = ["call", input + ":8:25"];
+    const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const trace = JSON.parse(run.stdout) as {
+      bindings: {
+        covariantOrigins?: { type: string; unionArm: string; depth: number }[];
+        covariantMerge?: { rule: string; result: string };
+        type: string;
+      }[];
+    };
+    assert.deepEqual(trace.bindings[0]?.covariantOrigins, [
+      { type: first, unionArm: "T[]", depth: 2 },
+      { type: "Row", unionArm: "Ref<T[], T[]>", depth: 1 },
+    ]);
+    assert.deepEqual(trace.bindings[0]?.covariantMerge, { rule: "subtype-scan", result: first });
+    assert.equal(trace.bindings[0]?.type, first);
+    const stockRun = compile(stock, ["--noEmit", input]);
+    const wakeRun = compile(typewake, ["--noEmit", input]);
+    assert.equal(stockRun.status, 1);
+    assert.equal(wakeRun.status, stockRun.status);
+    assert.equal(wakeRun.stdout, stockRun.stdout);
+    assert.equal(wakeRun.stderr, stockRun.stderr);
+  }
+});
+
+void test("relation separates the union arm checked from the arm reported", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-union-relation-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "case.ts");
+  writeFileSync(
+    input,
+    `type A = { kind: "a"; value: number };
+type B = { kind: "b"; value: string };
+type Target = A | B;
+declare const wrong: { kind: "b"; value: number };
+declare const right: { kind: "a"; value: 1 };
+const failed: Target = wrong;
+const passed: Target = right;
+`,
+  );
+
+  function unionAt(line: number) {
+    const run = spawnSync(typewake, ["relation", `${input}:${line}:7`, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    const { unions } = JSON.parse(run.stdout) as {
+      unions?: {
+        outcome: string;
+        arms: { type: string; outcome: string; rejection?: { path: string[]; source?: string; target?: string } }[];
+        diagnosticType?: string;
+        diagnosticRule?: string;
+      }[];
+    };
+    assert.ok(unions);
+    assert.equal(unions.length, 1);
+    return unions[0]!;
+  }
+
+  const failed = unionAt(6);
+  assert.equal(failed.outcome, "rejected");
+  assert.deepEqual(
+    failed.arms.map(({ type, outcome }) => [type, outcome]),
+    [["A", "rejected"], ["B", "rejected"]],
+  );
+  assert.deepEqual(failed.arms[1]?.rejection?.path, ["value"]);
+  assert.equal(failed.diagnosticType, "B");
+  assert.equal(failed.diagnosticRule, "discriminant");
+
+  const passed = unionAt(7);
+  assert.equal(passed.outcome, "accepted");
+  assert.equal(passed.arms.at(-1)?.type, "A");
+  assert.equal(passed.arms.at(-1)?.outcome, "accepted");
+  assert.equal(passed.diagnosticType, undefined);
+
+  const stockRun = compile(stock, ["--noEmit", input]);
+  const wakeRun = compile(typewake, ["--noEmit", input]);
+  assert.equal(stockRun.status, 1);
+  assert.equal(wakeRun.status, stockRun.status);
+  assert.equal(wakeRun.stdout, stockRun.stdout);
+});
+
+void test("relation preserves the nested rejection through a callback this type", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-union-rejection-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "case.ts");
+  const config = join(dir, "tsconfig.json");
+  writeFileSync(config, JSON.stringify({ compilerOptions: { strict: true }, files: ["case.ts"] }));
+  writeFileSync(
+    input,
+    `type A = { block: { cb: (this: { x: string }) => void } };
+type B = { other: number };
+declare const wrong: { block: { cb: (this: { x: number }) => void } };
+declare const right: { block: { cb: (this: { x: string }) => void } };
+const bad: A | B = wrong;
+const good: A | B = right;
+`,
+  );
+
+  for (const [line, outcome, path] of [
+    [5, "rejected", ["block", "cb", "this", "x"]],
+    [6, "accepted", undefined],
+  ] as const) {
+    const args = ["relation", `${input}:${line}:7`, "--project", config, "--json"];
+    const run = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout) as {
+      unions: { outcome: string; arms: { type: string; rejection?: { path: string[]; source?: string; target?: string } }[] }[];
+    };
+    assert.equal(report.unions[0]?.outcome, outcome);
+    assert.deepEqual(report.unions[0]?.arms.find((arm) => arm.type === "A")?.rejection?.path, path);
+  }
+
+  const stockRun = compile(stock, ["--noEmit", input]);
+  const wakeRun = compile(typewake, ["--noEmit", input]);
+  assert.equal(stockRun.status, 1);
+  assert.equal(wakeRun.status, stockRun.status);
+  assert.equal(wakeRun.stdout, stockRun.stdout);
 });

@@ -37,6 +37,8 @@ Point at the callee or an argument. typewake checks the file in compiler order a
 
 - `contextualType` is the type expected at the call expression. `inferenceSource` is the input recorded when the checker used return-type context to infer a generic argument. They can differ.
 - `returnType` is the return type of the signature the checker resolved. `bindings` contains the known type arguments observed for that signature, and `enclosingReturn` shows what the containing function returns.
+- A binding's `covariantCandidates` and `contravariantCandidates` are the inference inputs the checker retained at that attempt’s priority. For `join(0, 1)`, the candidates can be `0` and `1` while the binding is `0 | 1`. These lists do not identify which union arm supplied a type. Each shows up to eight entries; `omittedCandidates` counts the rest.
+- `covariantMerge` records the rule and result of merging several retained covariant candidates, before any final constraint handling. In a subtype scan a later candidate replaces the current type only when it is a supertype of it. For example, this can explain why the earlier of two incomparable candidates survives.
 - `rejected` keeps the actual and expected types and bindings from a failed positional-argument check. The rejected signature can differ from the resolved one.
 
 - `candidateMismatches` records failed positional-argument comparisons during signature selection. Each entry names the subtype or assignability pass. A later candidate can still succeed.
@@ -50,7 +52,7 @@ Call JSON uses schema version 1. Checker errors inside the call are in `diagnost
 ./typewake relation src/api.ts:42:1 --json
 ```
 
-Inspect the whole line. Each hit shows the types the checker compared, the accepted or rejected result it reused, and the earlier comparison in the same file that populated the cache entry. The column is validated like other source locations; it does not narrow the line filter.
+Inspect assignability to unions and reused comparisons on the line. For a union, see which arms the checker tried, a nested rejection path and its compared types, and the arm used in the diagnostic. A recursive assumption is accepted by the checker. A cache hit shows its result and the earlier comparison in the same file that populated the entry. The column is validated like other source locations; it does not narrow the line filter.
 
 Only reuse between distinct type pairs is shown. An empty list means no such reuse was recorded on the selected line, within the single-file capture; it is not an independent assignability check. JSON uses schema version 1.
 
@@ -61,6 +63,8 @@ Only reuse between distinct type pairs is shown. An empty list means no such reu
 ```
 
 Point at the variable reference whose narrowing you want to inspect. Each step records the observed source location and type; a guard also gives the checked expression and branch in `kind`. For direct union assignments, typewake reports the declared, assigned and resulting types. If a direct conditional initializer was observed producing the assigned type, it also reports both arms and their joined result.
+
+For an inferred `const` with a direct conditional or object-literal initializer, point at the variable's name in its declaration or at a later use. A conditional can show each arm's origin even when their types print the same, and `retainedArm` identifies the one input type the checker returned, when only one matches. This describes type reduction, not which branch JavaScript runs. An `inferred-initializer` step gives the declaration type if the initializer is an object literal or the conditional result does not already show that type.
 
 JSON uses schema version 1. `diagnostics` contains checker diagnostics overlapping the reference, before directive filtering. Inspection exits 0 even if the checker reports an error. An empty `steps` array means no supported transition was observed at this reference, not that the checker skipped control flow.
 
@@ -74,7 +78,11 @@ Stdout contains one JSON object on success. Schema version 1 includes `typewakeV
 
 `resultShape` reports whether an object result is a `tuple`, `array`, or `object`. When expanding an aliased object changes its display, `expandedResult` adds a bounded checker rendering; it may abbreviate members.
 
-The result `never` is a successful trace. typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. The command traces the selected reference; it does not run a full project diagnostic pass.
+The result `never` is a successful trace. typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. By default this is an isolated evaluation of the reference.
+
+For TS2589 (excessive type instantiation), pass the compiler's reported position to `typewake trace FILE:LINE:COLUMN --check --json`, even if it points at a name or expression. `checkedLimits` gives the guard, counter and diagnostic position from a fresh project check. A type reference also includes diagnostics inside that reference. If it directly annotates a variable, it includes a diagnostic on that variable’s name, not elsewhere in its initializer or on the same line. An empty array does not mean the whole project passed.
+
+`isolatedResult` is a separate type lookup at the selected reference or token. It can contain a type even when the project reports an error and is absent when the lookup cannot resolve a type. Checked inspection exits 0 regardless of the diagnosis; use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to capture conditional trace events at a type reference.
 
 Only conditional checks that actually run during this evaluation appear in the trace. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
 

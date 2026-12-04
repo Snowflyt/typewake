@@ -1,10 +1,11 @@
 diff --git a/checker.go b/checker.go
 --- a/checker.go
 +++ b/checker.go
-@@ -578,6 +578,10 @@ type Host interface {
+@@ -578,6 +578,11 @@
  var nextCheckerID atomic.Uint32
  
  type Checker struct {
++	TypewakeLimit                               func(*ast.Diagnostic, string, uint32)
 +	typewakeFlow                                *typewakeFlowCapture
 +	typewakeRelation                            *typewakeRelationCapture
 +	typewakeCall                                *typewakeCallCapture
@@ -12,7 +13,17 @@ diff --git a/checker.go b/checker.go
  	id                                          uint32
  	program                                     Program
  	compilerOptions                             *core.CompilerOptions
-@@ -9039,6 +9043,9 @@ func (c *Checker) chooseOverload(s *CallState, relation *Relation) *Signature {
+@@ -5875,6 +5880,9 @@
+ 		// Don't validate for-in initializer as it is already an error
+ 		if initializer != nil && !ast.IsForInStatement(node.Parent.Parent) {
+ 			initializerType := c.checkExpressionCached(initializer)
++			if f := c.typewakeFlow; f != nil {
++				f.infer(node, initializerType, t)
++			}
+ 			c.checkTypeAssignableToAndOptionallyElaborate(initializerType, t, node, initializer, nil /*headMessage*/, nil)
+ 			blockScopeKind := c.getCombinedNodeFlagsCached(node) & ast.NodeFlagsBlockScoped
+ 			if blockScopeKind == ast.NodeFlagsAwaitUsing {
+@@ -9039,6 +9047,9 @@
  				inferredTypeParameters = inferenceContext.inferredTypeParameters
  			}
  			checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferredTypeParameters)
@@ -22,7 +33,7 @@ diff --git a/checker.go b/checker.go
  			// If the original signature has a generic rest type, instantiation may produce a
  			// signature with different arity and we need to perform another arity check.
  			if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9061,6 +9068,9 @@ func (c *Checker) chooseOverload(s *CallState, relation *Relation) *Signature {
+@@ -9061,6 +9072,9 @@
  			if inferenceContext != nil {
  				typeArgumentTypes := c.inferTypeArguments(s.node, candidate, s.args, s.argCheckMode, inferenceContext)
  				checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferenceContext.inferredTypeParameters)
@@ -32,7 +43,7 @@ diff --git a/checker.go b/checker.go
  				// If the original signature has a generic rest type, instantiation may produce a
  				// signature with different arity and we need to perform another arity check.
  				if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9277,6 +9287,17 @@ func (c *Checker) isSignatureApplicable(node *ast.Node, args []*ast.Node, signat
+@@ -9277,6 +9291,17 @@
  			effectiveCheckArgumentNode := c.getEffectiveCheckNode(arg)
  			if !c.checkTypeRelatedToAndOptionallyElaborate(checkArgType, paramType, relation, core.IfElse(reportErrors, effectiveCheckArgumentNode, nil), effectiveCheckArgumentNode, headMessage, diagnosticOutput) {
  				c.maybeAddMissingAwaitInfo(arg, checkArgType, paramType, relation, reportErrors, diagnosticOutput)
@@ -50,7 +61,19 @@ diff --git a/checker.go b/checker.go
  				return false
  			}
  		}
-@@ -9406,6 +9427,9 @@ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args [
+@@ -9364,6 +9389,11 @@
+ }
+ 
+ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args []*ast.Node, checkMode CheckMode, context *InferenceContext) []*Type {
++	if capture := c.typewakeCall; capture != nil && capture.node == node {
++		previous := capture.inferenceScope
++		capture.inferenceScope = context
++		defer func() { capture.inferenceScope = previous }()
++	}
+ 	if ast.IsJsxOpeningLikeElement(node) {
+ 		return c.inferJsxTypeArguments(node, signature, checkMode, context)
+ 	}
+@@ -9409,6 +9439,9 @@
  					} else {
  						inferenceSourceType = instantiatedType
  					}
@@ -60,7 +83,7 @@ diff --git a/checker.go b/checker.go
  					// Inferences made from return types have lower priority than all other inferences.
  					c.inferTypes(context.inferences, inferenceSourceType, inferenceTargetType, InferencePriorityReturnType, false)
  				}
-@@ -10911,7 +10935,11 @@ func (c *Checker) checkConditionalExpression(node *ast.Node, checkMode CheckMode) *Type {
+@@ -10911,7 +10944,11 @@
  	c.checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType(cond.Condition, t, cond.WhenTrue)
  	type1 := c.checkExpressionEx(cond.WhenTrue, checkMode)
  	type2 := c.checkExpressionEx(cond.WhenFalse, checkMode)
@@ -73,7 +96,16 @@ diff --git a/checker.go b/checker.go
  }
  
  func (c *Checker) checkTruthinessExpression(node *ast.Node, checkMode CheckMode) *Type {
-@@ -24209,12 +24237,21 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -22020,7 +22057,7 @@
+ 		if tr := c.tracer; tr != nil {
+ 			tr.Instant(tracing.PhaseCheckTypes, "instantiateType_DepthLimit", map[string]any{"typeId": t.id, "instantiationDepth": c.instantiationDepth, "instantiationCount": c.instantiationCount})
+ 		}
+-		c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
++		c.typewakeRecordLimit(c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite), 0)
+ 		return c.errorType
+ 	}
+ 	index := c.findActiveMapper(m)
+@@ -24209,14 +24246,23 @@
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
@@ -93,9 +125,12 @@ diff --git a/checker.go b/checker.go
 +		wake = typewakeStart(root, capture, parent, previous)
 +		previous = wake.Step
  		if tailCount == 1000 {
- 			c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
+-			c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
++			c.typewakeRecordLimit(c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite), tailCount)
  			return c.errorType
-@@ -24235,6 +24272,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+ 		}
+ 		checkType := c.instantiateType(c.getActualTypeVariable(root.checkType), mapper)
+@@ -24235,6 +24281,7 @@
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -103,7 +138,7 @@ diff --git a/checker.go b/checker.go
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24289,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24251,6 +24298,7 @@
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -111,7 +146,7 @@ diff --git a/checker.go b/checker.go
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24282,7 +24321,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24282,7 +24330,7 @@
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -120,7 +155,7 @@ diff --git a/checker.go b/checker.go
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24330,19 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24291,15 +24339,19 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -140,7 +175,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24352,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24309,6 +24361,7 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -148,7 +183,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  				}
-@@ -24321,6 +24365,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24321,6 +24374,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -156,7 +191,7 @@ diff --git a/checker.go b/checker.go
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24375,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24330,6 +24384,7 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -164,7 +199,7 @@ diff --git a/checker.go b/checker.go
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24383,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24337,6 +24392,7 @@
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -172,7 +207,7 @@ diff --git a/checker.go b/checker.go
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24393,9 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24346,8 +24402,9 @@
  		break
  	}
  	if extraTypes != nil {
@@ -183,11 +218,119 @@ diff --git a/checker.go b/checker.go
  	return result
  }
  
+diff --git a/inference.go b/inference.go
+--- a/inference.go
++++ b/inference.go
+@@ -17,6 +17,7 @@
+ 	inferences        []*InferenceInfo
+ 	originalSource    *Type
+ 	originalTarget    *Type
++	typewakeUnionArm  *Type
+ 	priority          InferencePriority
+ 	inferencePriority InferencePriority
+ 	contravariant     bool
+@@ -221,6 +222,9 @@
+ 							// This ensures candidates with the highest depth are stored first.
+ 							inference.candidates = slices.Insert(inference.candidates, index, candidate)
+ 							inference.candidateDepths = slices.Insert(inference.candidateDepths, index, n.depth)
++							if capture := c.typewakeCall; capture != nil && capture.inferenceScope != nil && slices.Contains(capture.inferenceScope.inferences, inference) {
++								capture.recordCovariantArm(inference, candidate, n.typewakeUnionArm)
++							}
+ 							clearCachedInferences(n.inferences)
+ 						}
+ 					}
+@@ -435,7 +439,12 @@
+ 				for i := range sources {
+ 					saveInferencePriority := n.inferencePriority
+ 					n.inferencePriority = InferencePriorityMaxValue
++					arm := n.typewakeUnionArm
++					if arm == nil && c.typewakeCall != nil {
++						n.typewakeUnionArm = t
++					}
+ 					c.inferFromTypes(n, sources[i], t)
++					n.typewakeUnionArm = arm
+ 					if n.inferencePriority == n.priority {
+ 						matched[i] = true
+ 					}
+@@ -1418,12 +1427,24 @@
+ 	// If all inferences were made from a position that implies a combined result, infer a union type.
+ 	// Otherwise, infer a common supertype.
+ 	var unwidenedType *Type
++	var rule string
+ 	if inference.priority&InferencePriorityPriorityImpliesCombination != 0 {
++		if len(baseCandidates) > 1 {
++			rule = "union"
++		}
+ 		unwidenedType = c.getUnionTypeEx(baseCandidates, UnionReductionSubtype, nil, nil)
+ 	} else {
+-		unwidenedType = c.getCommonSupertype(baseCandidates)
++		unwidenedType, rule = c.getCommonSupertype(baseCandidates)
+ 	}
+-	return c.getWidenedType(unwidenedType)
++	result := c.getWidenedType(unwidenedType)
++	if capture := c.typewakeCall; capture != nil && capture.inferenceScope != nil && slices.Contains(capture.inferenceScope.inferences, inference) {
++		if rule == "" {
++			delete(capture.covariantMerges, inference)
++		} else {
++			capture.covariantMerges[inference] = typewakeCovariantMerge{rule: rule, result: result}
++		}
++	}
++	return result
+ }
+ 
+ func (c *Checker) getContravariantInference(inference *InferenceInfo) *Type {
+@@ -1493,9 +1514,9 @@
+ 	return nil
+ }
+ 
+-func (c *Checker) getCommonSupertype(types []*Type) *Type {
++func (c *Checker) getCommonSupertype(types []*Type) (*Type, string) {
+ 	if len(types) == 1 {
+-		return types[0]
++		return types[0], ""
+ 	}
+ 	// Remove nullable types from each of the candidates.
+ 	primaryTypes := types
+@@ -1508,27 +1529,28 @@
+ 	// of those literal types. Otherwise, return the leftmost type for which no type to the
+ 	// right is a supertype.
+ 	var supertype *Type
++	var rule string
+ 	if c.literalTypesWithSameBaseType(primaryTypes) {
+-		supertype = c.getUnionType(primaryTypes)
++		supertype, rule = c.getUnionType(primaryTypes), "same-base-literals"
+ 	} else {
+-		supertype = c.getSingleCommonSupertype(primaryTypes)
++		supertype, rule = c.getSingleCommonSupertype(primaryTypes)
+ 	}
+ 	// Add any nullable types that occurred in the candidates back to the result.
+ 	if core.Same(primaryTypes, types) {
+-		return supertype
++		return supertype, rule
+ 	}
+-	return c.getNullableType(supertype, c.getCombinedTypeFlags(types)&TypeFlagsNullable)
++	return c.getNullableType(supertype, c.getCombinedTypeFlags(types)&TypeFlagsNullable), rule
+ }
+ 
+-func (c *Checker) getSingleCommonSupertype(types []*Type) *Type {
++func (c *Checker) getSingleCommonSupertype(types []*Type) (*Type, string) {
+ 	// First, find the leftmost type for which no type to the right is a strict supertype, and if that
+ 	// type is a strict supertype of all other candidates, return it. Otherwise, return the leftmost type
+ 	// for which no type to the right is a (regular) supertype.
+ 	candidate := c.findLeftmostType(types, (*Checker).isTypeStrictSubtypeOf)
+ 	if core.Every(types, func(t *Type) bool { return t == candidate || c.isTypeStrictSubtypeOf(t, candidate) }) {
+-		return candidate
++		return candidate, "strict-supertype"
+ 	}
+-	return c.findLeftmostType(types, (*Checker).isTypeSubtypeOf)
++	return c.findLeftmostType(types, (*Checker).isTypeSubtypeOf), "subtype-scan"
+ }
+ 
+ func (c *Checker) findLeftmostType(types []*Type, f func(c *Checker, s *Type, t *Type) bool) *Type {
 diff --git a/relater.go b/relater.go
-index e649e25..18ed76d 100644
 --- a/relater.go
 +++ b/relater.go
-@@ -194,6 +194,9 @@ func (c *Checker) isTypeRelatedTo(source *Type, target *Type, relation *Relation
+@@ -194,6 +194,9 @@
  		id, _ := getRelationKey(source, target, IntersectionStateNone, relation == c.identityRelation, false)
  		related := relation.get(id)
  		if related != RelationComparisonResultNone {
@@ -197,7 +340,19 @@ index e649e25..18ed76d 100644
  			return related&RelationComparisonResultSucceeded != 0
  		}
  	}
-@@ -373,6 +376,9 @@ func (c *Checker) checkTypeRelatedToEx(
+@@ -367,12 +370,21 @@
+ 	r := c.getRelater()
+ 	r.relation = relation
+ 	r.errorNode = errorNode
++	if capture := c.typewakeRelation; capture != nil && relation == c.assignableRelation {
++		r.typewakeAtRoot = errorNode
++		if hint := capture.assignment; errorNode == nil && hint.source == source && hint.target == target {
++			r.typewakeAtRoot = hint.node
++		}
++	}
+ 	r.relationCount = (16_000_000 - relation.size()) / 8
+ 	result := r.isRelatedToEx(source, target, RecursionFlagsBoth, errorNode != nil /*reportErrors*/, headMessage, IntersectionStateNone)
+ 	if r.overflow {
  		// Record this relation as having failed such that we don't attempt the overflowing operation again.
  		id, _ := getRelationKey(source, target, IntersectionStateNone, relation == c.identityRelation, false /*ignoreConstraints*/)
  		relation.set(id, RelationComparisonResultFailed|core.IfElse(r.relationCount <= 0, RelationComparisonResultComplexityOverflow, RelationComparisonResultStackDepthOverflow))
@@ -207,15 +362,230 @@ index e649e25..18ed76d 100644
  		if tr := c.tracer; tr != nil {
  			tr.Instant(tracing.PhaseCheckTypes, "checkTypeRelatedTo_DepthLimit", map[string]any{"sourceId": source.id, "targetId": target.id, "depth": len(r.sourceStack), "targetDepth": len(r.targetStack)})
  		}
-@@ -2545,6 +2551,7 @@ type ErrorChain struct {
+@@ -395,6 +407,9 @@
+ 		}
+ 		c.reportDiagnostic(createDiagnosticChainFromErrorChain(r.errorChain, r.errorNode, r.relatedInfo), diagnosticOutput)
+ 	}
++	if r.typewakeUnion != nil {
++		r.typewakeUnion.result = result
++	}
+ 	c.putRelater(r)
+ 	return result != TernaryFalse
+ }
+@@ -428,6 +443,11 @@
+ }
+ 
+ func (c *Checker) checkTypeRelatedToAndOptionallyElaborate(source *Type, target *Type, relation *Relation, errorNode *ast.Node, expr *ast.Node, headMessage *diagnostics.Message, diagnosticOutput *[]*ast.Diagnostic) bool {
++	if capture := c.typewakeRelation; capture != nil && errorNode != nil && relation == c.assignableRelation {
++		previous := capture.assignment
++		capture.assignment = typewakeComparison{source, target, errorNode}
++		defer func() { capture.assignment = previous }()
++	}
+ 	if c.isTypeRelatedTo(source, target, relation) {
+ 		return true
+ 	}
+@@ -877,22 +897,27 @@
+ }
+ 
+ func (c *Checker) getBestMatchingType(source *Type, target *Type, isRelatedTo func(source *Type, target *Type) Ternary) *Type {
++	choice, _ := c.bestDiagnosticUnionArm(source, target, isRelatedTo)
++	return choice
++}
++
++func (c *Checker) bestDiagnosticUnionArm(source *Type, target *Type, isRelatedTo func(source *Type, target *Type) Ternary) (*Type, string) {
+ 	if t := c.findMatchingDiscriminantType(source, target, isRelatedTo); t != nil {
+-		return t
++		return t, "discriminant"
+ 	}
+ 	if t := c.findMatchingTypeReferenceOrTypeAliasReference(source, target); t != nil {
+-		return t
++		return t, "same-reference"
+ 	}
+ 	if t := c.findBestTypeForObjectLiteral(source, target); t != nil {
+-		return t
++		return t, "object-literal"
+ 	}
+ 	if t := c.findBestTypeForInvokable(source, target, SignatureKindCall); t != nil {
+-		return t
++		return t, "callable"
+ 	}
+ 	if t := c.findBestTypeForInvokable(source, target, SignatureKindConstruct); t != nil {
+-		return t
++		return t, "constructable"
+ 	}
+-	return c.findMostOverlappyType(source, target)
++	return c.findMostOverlappyType(source, target), "property-overlap"
+ }
+ 
+ func (c *Checker) findMatchingTypeReferenceOrTypeAliasReference(source *Type, unionTarget *Type) *Type {
+@@ -1452,10 +1477,10 @@
+ }
+ 
+ func (c *Checker) isSignatureAssignableTo(source *Signature, target *Signature, ignoreReturnTypes bool) bool {
+-	return c.compareSignaturesRelated(source, target, core.IfElse(ignoreReturnTypes, SignatureCheckModeIgnoreReturnTypes, SignatureCheckModeNone), false /*reportErrors*/, nil /*errorReporter*/, c.compareTypesAssignable, nil /*reportUnreliableMarkers*/) != TernaryFalse
++	return c.compareSignaturesRelated(source, target, core.IfElse(ignoreReturnTypes, SignatureCheckModeIgnoreReturnTypes, SignatureCheckModeNone), false /*reportErrors*/, nil /*errorReporter*/, c.compareTypesAssignable, nil /*reportUnreliableMarkers*/, nil /*typewakeArm*/) != TernaryFalse
+ }
+ 
+-func (c *Checker) compareSignaturesRelated(source *Signature, target *Signature, checkMode SignatureCheckMode, reportErrors bool, errorReporter ErrorReporter, compareTypes TypeComparer, reportUnreliableMarkers *TypeMapper) Ternary {
++func (c *Checker) compareSignaturesRelated(source *Signature, target *Signature, checkMode SignatureCheckMode, reportErrors bool, errorReporter ErrorReporter, compareTypes TypeComparer, reportUnreliableMarkers *TypeMapper, arm *typewakeUnionArm) Ternary {
+ 	if source == target {
+ 		return TernaryTrue
+ 	}
+@@ -1503,6 +1528,10 @@
+ 		targetThisType := c.getThisTypeOfSignature(target)
+ 		if targetThisType != nil {
+ 			// void sources are assignable to anything.
++			var previous typewakeRejection
++			if arm != nil {
++				previous = arm.enter("this")
++			}
+ 			var related Ternary
+ 			if !strictVariance {
+ 				related = compareTypes(sourceThisType, targetThisType, false /*reportErrors*/)
+@@ -1510,6 +1539,9 @@
+ 			if related == TernaryFalse {
+ 				related = compareTypes(targetThisType, sourceThisType, reportErrors)
+ 			}
++			if arm != nil {
++				arm.leave(previous, related)
++			}
+ 			if related == TernaryFalse {
+ 				if reportErrors {
+ 					errorReporter(diagnostics.The_this_types_of_each_signature_are_incompatible)
+@@ -1565,7 +1597,7 @@
+ 				c.getTypeFacts(sourceType, TypeFactsIsUndefinedOrNull) == c.getTypeFacts(targetType, TypeFactsIsUndefinedOrNull)
+ 			var related Ternary
+ 			if callbacks {
+-				related = c.compareSignaturesRelated(targetSig, sourceSig, checkMode&SignatureCheckModeStrictArity|core.IfElse(strictVariance, SignatureCheckModeStrictCallback, SignatureCheckModeBivariantCallback), reportErrors, errorReporter, compareTypes, reportUnreliableMarkers)
++				related = c.compareSignaturesRelated(targetSig, sourceSig, checkMode&SignatureCheckModeStrictArity|core.IfElse(strictVariance, SignatureCheckModeStrictCallback, SignatureCheckModeBivariantCallback), reportErrors, errorReporter, compareTypes, reportUnreliableMarkers, arm)
+ 			} else {
+ 				if checkMode&SignatureCheckModeCallback == 0 && !strictVariance {
+ 					related = compareTypes(sourceType, targetType, false /*reportErrors*/)
+@@ -2545,22 +2577,26 @@
  }
  
  type Relater struct {
+-	c              *Checker
+-	relation       *Relation
+-	errorNode      *ast.Node
+-	errorChain     *ErrorChain
+-	relatedInfo    []*ast.Diagnostic
+-	maybeKeys      []CacheHashKey
+-	maybeKeysSet   collections.Set[CacheHashKey]
+-	sourceStack    []*Type
+-	targetStack    []*Type
+-	maybeCount     int
+-	sourceDepth    int
+-	targetDepth    int
+-	expandingFlags ExpandingFlags
+-	overflow       bool
+-	relationCount  int
+-	next           *Relater
++	typewakeAtRoot  *ast.Node
++	typewakeArm     *typewakeUnionArm
++	typewakeUnion   *typewakeUnionComparison
 +	typewakePending map[CacheHashKey]typewakeComparison
- 	c              *Checker
- 	relation       *Relation
- 	errorNode      *ast.Node
-@@ -3070,6 +3077,9 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
++	c               *Checker
++	relation        *Relation
++	errorNode       *ast.Node
++	errorChain      *ErrorChain
++	relatedInfo     []*ast.Diagnostic
++	maybeKeys       []CacheHashKey
++	maybeKeysSet    collections.Set[CacheHashKey]
++	sourceStack     []*Type
++	targetStack     []*Type
++	maybeCount      int
++	sourceDepth     int
++	targetDepth     int
++	expandingFlags  ExpandingFlags
++	overflow        bool
++	relationCount   int
++	next            *Relater
+ }
+ 
+ func (c *Checker) getRelater() *Relater {
+@@ -2619,6 +2655,12 @@
+ 	// side) or the type variable (on the target side).
+ 	source := r.c.getNormalizedType(originalSource, false /*writing*/)
+ 	target := r.c.getNormalizedType(originalTarget, true /*writing*/)
++	if node := r.typewakeAtRoot; node != nil {
++		r.typewakeAtRoot = nil
++		if target.flags&TypeFlagsUnion != 0 {
++			r.typewakeUnion = r.c.typewakeUnionAt(node, source, target)
++		}
++	}
+ 	if source == target {
+ 		return TernaryTrue
+ 	}
+@@ -2969,6 +3011,10 @@
+ }
+ 
+ func (r *Relater) typeRelatedToSomeType(source *Type, target *Type, reportErrors bool, intersectionState IntersectionState) Ternary {
++	trace := r.typewakeUnion
++	if trace != nil && (trace.source != source || trace.target != target) {
++		trace = nil
++	}
+ 	targetTypes := target.Types()
+ 	if target.flags&TypeFlagsUnion != 0 {
+ 		if containsType(targetTypes, source) {
+@@ -3005,28 +3051,53 @@
+ 		}
+ 		match := r.c.getMatchingUnionConstituentForType(target, source)
+ 		if match != nil {
+-			related := r.isRelatedToEx(source, match, RecursionFlagsTarget, false /*reportErrors*/, nil /*headMessage*/, intersectionState)
++			related := r.compareUnionArm(trace, source, match, "matching", intersectionState)
+ 			if related != TernaryFalse {
+ 				return related
+ 			}
+ 		}
+ 	}
+ 	for _, t := range targetTypes {
+-		related := r.isRelatedToEx(source, t, RecursionFlagsTarget, false /*reportErrors*/, nil /*headMessage*/, intersectionState)
++		related := r.compareUnionArm(trace, source, t, "scan", intersectionState)
+ 		if related != TernaryFalse {
+ 			return related
+ 		}
+ 	}
+ 	if reportErrors {
+ 		// Elaborate only if we can find a best matching type in the target union
+-		bestMatchingType := r.c.getBestMatchingType(source, target, r.isRelatedToSimple)
++		bestMatchingType, reason := r.c.bestDiagnosticUnionArm(source, target, r.isRelatedToSimple)
+ 		if bestMatchingType != nil {
++			if trace != nil {
++				trace.diagnostic, trace.diagnosticRule = bestMatchingType, reason
++			}
+ 			r.isRelatedToEx(source, bestMatchingType, RecursionFlagsTarget, true /*reportErrors*/, nil /*headMessage*/, intersectionState)
+ 		}
+ 	}
+ 	return TernaryFalse
+ }
+ 
++func (r *Relater) compareUnionArm(trace *typewakeUnionComparison, source, target *Type, phase string, state IntersectionState) Ternary {
++	previous := r.typewakeArm
++	if trace != nil && len(trace.arms) < 32 {
++		r.typewakeArm = &typewakeUnionArm{target: target, phase: phase}
++	}
++	result := r.isRelatedToEx(source, target, RecursionFlagsTarget, false, nil, state)
++	if trace != nil {
++		if r.typewakeArm != previous {
++			arm := r.typewakeArm
++			r.typewakeArm = previous
++			arm.result = result
++			if result != TernaryFalse {
++				arm.rejection = typewakeRejection{}
++			}
++			trace.arms = append(trace.arms, *arm)
++		} else {
++			trace.omitted++
++		}
++	}
++	return result
++}
++
+ func (r *Relater) typeRelatedToEachType(source *Type, target *Type, reportErrors bool, intersectionState IntersectionState) Ternary {
+ 	result := TernaryTrue
+ 	targetTypes := target.Types()
+@@ -3070,6 +3141,9 @@
  			// We are elaborating errors and the cached result is a failure not due to a comparison overflow,
  			// so we will do the comparison again to generate an error message.
  		} else {
@@ -225,7 +595,7 @@ index e649e25..18ed76d 100644
  			r.c.reliabilityFlags |= entry & (RelationComparisonResultReportsUnmeasurable | RelationComparisonResultReportsUnreliable)
  			if reportErrors && entry&RelationComparisonResultOverflow != 0 {
  				message := core.IfElse(entry&RelationComparisonResultComplexityOverflow != 0,
-@@ -3105,6 +3115,14 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
+@@ -3105,6 +3179,14 @@
  		return TernaryFalse
  	}
  	maybeStart := len(r.maybeKeys)
@@ -240,7 +610,7 @@ index e649e25..18ed76d 100644
  	r.maybeKeys = append(r.maybeKeys, id)
  	r.maybeKeysSet.Add(id)
  	saveExpandingFlags := r.expandingFlags
-@@ -3160,6 +3178,9 @@ func (r *Relater) recursiveTypeRelatedTo(source *Type, target *Type, reportError
+@@ -3160,6 +3242,9 @@
  		// A false result goes straight into global cache (when something is false under
  		// assumptions it will also be false without assumptions)
  		r.relation.set(id, RelationComparisonResultFailed|propagatingVarianceFlags)
@@ -250,7 +620,7 @@ index e649e25..18ed76d 100644
  		r.relationCount--
  		r.resetMaybeStack(maybeStart, propagatingVarianceFlags, false)
  	}
-@@ -3171,8 +3192,14 @@ func (r *Relater) resetMaybeStack(maybeStart int, propagatingVarianceFlags Relat
+@@ -3171,8 +3256,14 @@
  		r.maybeKeysSet.Delete(r.maybeKeys[i])
  		if markAllAsSucceeded {
  			r.relation.set(r.maybeKeys[i], RelationComparisonResultSucceeded|propagatingVarianceFlags)
@@ -265,6 +635,44 @@ index e649e25..18ed76d 100644
  	}
  	r.maybeKeys = r.maybeKeys[:maybeStart]
  }
+@@ -4249,7 +4340,15 @@
+ 		if targetProp.Flags&ast.SymbolFlagsPrototype == 0 && (!numericNamesOnly || isNumericLiteralName(name) || name == "length") && (!optionalsOnly || targetProp.Flags&ast.SymbolFlagsOptional != 0) {
+ 			sourceProp := r.c.getPropertyOfType(source, name)
+ 			if sourceProp != nil && sourceProp != targetProp {
++				var previous typewakeRejection
++				arm := r.typewakeArm
++				if arm != nil {
++					previous = arm.enter(name)
++				}
+ 				related := r.propertyRelatedTo(source, target, sourceProp, targetProp, r.c.getNonMissingTypeOfSymbol, reportErrors, intersectionState, r.relation == r.c.comparableRelation)
++				if arm != nil {
++					arm.leave(previous, related)
++				}
+ 				if related == TernaryFalse {
+ 					return TernaryFalse
+ 				}
+@@ -4332,7 +4431,11 @@
+ 		return TernaryTrue
+ 	}
+ 	effectiveSource := getTypeOfSourceProperty(sourceProp)
+-	return r.isRelatedToEx(effectiveSource, effectiveTarget, RecursionFlagsBoth, reportErrors, nil /*headMessage*/, intersectionState)
++	related := r.isRelatedToEx(effectiveSource, effectiveTarget, RecursionFlagsBoth, reportErrors, nil /*headMessage*/, intersectionState)
++	if arm := r.typewakeArm; arm != nil && related == TernaryFalse {
++		arm.reject(effectiveSource, effectiveTarget)
++	}
++	return related
+ }
+ 
+ func (r *Relater) reportUnmatchedProperty(source *Type, target *Type, unmatchedProperty *ast.Symbol, requireOptionalProperties bool) {
+@@ -4548,7 +4651,7 @@
+ 	isRelatedToWorker := func(source *Type, target *Type, reportErrors bool) Ternary {
+ 		return r.isRelatedToEx(source, target, RecursionFlagsBoth, reportErrors, nil /*headMessage*/, intersectionState)
+ 	}
+-	return r.c.compareSignaturesRelated(source, target, checkMode, reportErrors, r.reportError, isRelatedToWorker, r.c.reportUnreliableMapper)
++	return r.c.compareSignaturesRelated(source, target, checkMode, reportErrors, r.reportError, isRelatedToWorker, r.c.reportUnreliableMapper, r.typewakeArm)
+ }
+ 
+ func (r *Relater) signaturesIdenticalTo(source *Type, target *Type, kind SignatureKind) Ternary {
 diff --git a/flow.go b/flow.go
 --- a/flow.go
 +++ b/flow.go
