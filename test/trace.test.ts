@@ -1688,3 +1688,41 @@ void test("explains retained conditional inference candidates at signature posit
     ]);
   }
 });
+
+void test("call points to the initializer of an inferred callback on error", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-callback-source-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "example.ts");
+  writeFileSync(
+    file,
+    `declare function make<T>(value: T): (arg: T) => void;
+const use = (make(42));
+const annotated: (arg: number) => void = make(42);
+let mutable = make(42);
+use("wrong");
+annotated("wrong");
+mutable("wrong");
+use(42);
+{
+  const use = make("another");
+  use(42);
+}
+`,
+  );
+  const cases = [
+    [5, { line: 2, column: 14, source: "make(42)" }],
+    [6, undefined],
+    [7, undefined],
+    [8, undefined],
+    [11, { line: 10, column: 15, source: 'make("another")' }],
+  ] as const;
+  for (const [line, target] of cases) {
+    const args = ["call", file + ":" + line + ":3"];
+    const json = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).calleeInitializer, target);
+  }
+  const plain = spawnSync(typewake, ["call", "example.ts:5:5"], { cwd: dir, encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /callee gets its type from example\.ts:2:14: make\(42\)/);
+});

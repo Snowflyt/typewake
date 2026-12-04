@@ -625,3 +625,28 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, node *ast.Node) (Typewa
 	}
 	return out, call, enclosing, diagnostics
 }
+
+func (c *Checker) TypewakeCalleeInitializer(call *ast.Node) *ast.Node {
+	if !ast.IsCallExpression(call) || ast.IsInJSFile(call) {
+		return nil
+	}
+	callee := ast.SkipParentheses(call.Expression())
+	if !ast.IsIdentifier(callee) {
+		return nil
+	}
+	symbol := c.getResolvedSymbolOrNil(callee)
+	if symbol == nil || symbol.ValueDeclaration == nil {
+		return nil
+	}
+	decl := symbol.ValueDeclaration
+	if !ast.IsVariableDeclaration(decl) || decl.Type() != nil || decl.Initializer() == nil ||
+		c.getCombinedNodeFlagsCached(decl)&ast.NodeFlagsConst == 0 ||
+		ast.GetSourceFileOfNode(decl) != ast.GetSourceFileOfNode(call) {
+		return nil
+	}
+	init := ast.SkipParentheses(decl.Initializer())
+	if ast.IsCallExpression(init) {
+		return init
+	}
+	return nil
+}
