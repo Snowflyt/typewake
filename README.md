@@ -84,9 +84,11 @@ Stdout contains one JSON object on success. Schema version 1 includes `typewakeV
 
 The result `never` is a successful trace. typewake exits 0 when it resolves the reference, 1 when the checker cannot resolve it, and 2 for an invalid command, location, or project. Error messages go to stderr. By default this is an isolated evaluation of the reference.
 
-For TS2589 (excessive type instantiation), pass the compiler's reported position to `typewake trace FILE:LINE:COLUMN --check --json`, even if it points at a name or expression. `checkedLimits` gives the guard, counter and diagnostic position from a fresh project check. A type reference also includes diagnostics inside that reference. If it directly annotates a variable, it includes a diagnostic on that variable’s name, not elsewhere in its initializer or on the same line. An empty array does not mean the whole project passed.
+Use `typewake trace FILE:LINE:COLUMN --check` to see project diagnostics alongside the isolated type. For example, a generic pipeline can evaluate to `number[]` in isolation while the project rejects a type argument.
 
-`isolatedResult` is a separate type lookup at the selected reference or token. It can contain a type even when the project reports an error and is absent when the lookup cannot resolve a type. Checked inspection exits 0 regardless of the diagnosis; use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to capture conditional trace events at a type reference.
+The check includes diagnostics at the selected position or inside the selected type reference. If that reference directly annotates a variable, the check also includes diagnostics on that variable’s name. Add `--json` for the compiler's full diagnostic messages and locations. At a rejected nested type argument, the output also shows the enclosing reference. For TS2589, `checkedLimits` gives the observed guard and counter.
+
+Checked inspection exits 0 when it completes, even when it finds a project error. Use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to capture individual conditional evaluations.
 
 Only conditional checks that actually run during this evaluation appear in the trace. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
 

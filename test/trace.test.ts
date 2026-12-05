@@ -370,7 +370,7 @@ void test("shows typewake help and the pinned compiler version", () => {
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
-  assert.match(traceHelp.stdout, /--check\s+Use the project check to explain TS2589/);
+  assert.match(traceHelp.stdout, /--check\s+Show project diagnostics beside the isolated type result/);
   assert.match(traceHelp.stdout, /--why STEP.*printed step number/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
@@ -1135,7 +1135,7 @@ void test("checks project recursion limits without warming them with the isolate
   assert.equal(missing.status, 0);
   assert.match(
     missing.stdout,
-    /^No TS2589 at the selected location in the project check\.\nIsolated result: \(unresolved\)\n$/,
+    /^TS2304 at 1:15: Cannot find name .Missing.\.\nIsolated result: \(unresolved\)\n$/,
   );
   assert.equal(stockCheck().status, 1);
 
@@ -1905,4 +1905,47 @@ void test("locates a diagnostic shared by nested calls", (t) => {
     assert.ok(run.stdout.includes(`  call returns: ${returnType}\n`));
     assert.doesNotMatch(run.stdout, /TS2794/);
   }
+});
+
+void test("checked trace separates an isolated type from a rejected constraint", () => {
+  const file = join(fixtures, "checked-constraint", "index.ts");
+  const lines = readFileSync(file, "utf8").split("\n");
+  function select(line: number, column: number) {
+    const run = spawnSync(typewake, ["trace", `${file}:${line}:${column}`, "--check", "--json"], {
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout) as {
+      checkedDiagnostics?: { code: number; column: number; details?: unknown }[];
+      isolatedResult?: string;
+      enclosingIsolated?: { reference: string; result: string };
+    };
+  }
+
+  const valid = select(3, lines[2].indexOf("Read<") + 1);
+  assert.equal(valid.isolatedResult, "1");
+  assert.equal(valid.checkedDiagnostics, undefined);
+
+  const invalid = select(3, lines[2].lastIndexOf("Read<") + 1);
+  assert.equal(invalid.isolatedResult, '"x  y"');
+  assert.equal(invalid.checkedDiagnostics?.length, 1);
+  assert.equal(invalid.checkedDiagnostics[0].code, 2344);
+  assert.equal(invalid.checkedDiagnostics[0].column, lines[2].lastIndexOf("Read<") + 6);
+  assert.match(JSON.stringify(invalid.checkedDiagnostics[0].details), /not assignable/);
+
+  const plain = spawnSync(
+    typewake,
+    ["trace", `${file}:3:${lines[2].lastIndexOf("Read<") + 6}`, "--check"],
+    { encoding: "utf8" },
+  );
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /Type argument \{ value: "x  y" \} fails its constraint/);
+
+  const suppressed = select(5, lines[4].indexOf("Read<") + 1);
+  assert.equal(suppressed.isolatedResult, '"y"');
+  assert.equal(suppressed.checkedDiagnostics, undefined);
+
+  const nested = select(8, lines[7].indexOf("Read<") + 1);
+  assert.equal(nested.isolatedResult, '"z"');
+  assert.deepEqual(nested.enclosingIsolated, { reference: "Outer", result: '"z"[]' });
 });
