@@ -36,6 +36,7 @@ Usage:
   typewake call FILE:LINE:COLUMN       Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
+  typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type
   typewake tsc [options]              Run the bundled TypeScript compiler
   typewake --version
 
@@ -71,7 +72,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "A diagnostic location with a column also works; the check still covers the whole line.")
 			fmt.Fprintln(out, "Example: typewake relation src/index.ts:42")
 		case "trace":
-			fmt.Fprintln(out, "Point at a type reference. For TS2589, use its reported location and add --check.")
+			fmt.Fprintln(out, "Point at a type reference, or pass a compiler diagnostic location with --check.")
 			fmt.Fprintln(out, "Example: typewake trace src/index.ts:42:18")
 		}
 		if command != "relation" {
@@ -80,7 +81,7 @@ func runTypewakeTrace(args []string, command string) int {
 		fmt.Fprintln(out, "\n  --project PATH  Use this tsconfig.json or project directory (default: nearest tsconfig.json).")
 		fmt.Fprintln(out, "  --json          Print structured output.")
 		if command == "trace" {
-			fmt.Fprintln(out, "  --check         Use the project check to explain TS2589.")
+			fmt.Fprintln(out, "  --check         Show project diagnostics beside the isolated type result.")
 			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
 			fmt.Fprintln(out, "  --find TYPE     Show steps that display this exact type.")
 			fmt.Fprintln(out, "  --why STEP      Explain a comparison or inference by its printed step number.")
@@ -90,7 +91,7 @@ func runTypewakeTrace(args []string, command string) int {
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
 	if command == "trace" {
-		flags.BoolVar(&check, "check", false, "check the project for TS2589 at the compiler's reported location or a type reference")
+		flags.BoolVar(&check, "check", false, "show project diagnostics beside the isolated type result")
 		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 		flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
 		flags.Func("why", "explain a recorded step by number", func(value string) error {
@@ -225,17 +226,27 @@ func runTypewakeTrace(args []string, command string) int {
 			node = ref
 			start = scanner.GetTokenPosOfNode(ref, file, false)
 		}
-		limits := typewakeCheckedLimits(checked, checked.GetSourceFile(fileName), position, ref)
+		report := typewakeCheckLocation(checked, checked.GetSourceFile(fileName), position, ref)
 		result := ""
+		var enclosing *typewakeIsolatedType
 		if node != nil && (ast.IsExpression(node) || ast.IsTypeNode(node)) {
 			c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 			defer release()
 			if t := c.TypewakeTypeAtLocation(node); t != nil {
 				result = c.TypeToString(t)
 			}
+			if ref != nil && ref.Parent != nil && ref.Parent.Kind == ast.KindTypeReference &&
+				slices.ContainsFunc(report.diagnostics, func(d typewakeCheckedDiagnostic) bool { return d.Code == 2344 }) {
+				if t := c.TypewakeTypeAtLocation(ref.Parent); t != nil {
+					enclosing = &typewakeIsolatedType{
+						Reference: scanner.GetTextOfNode(ref.Parent.AsTypeReferenceNode().TypeName),
+						Result:    c.TypeToStringEx(t, nil, checker.TypeFormatFlagsInTypeAlias, nil),
+					}
+				}
+			}
 		}
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
-		return printTypewakeCheckedTrace(file.FileName(), line+1, int(col)+1, limits, result, outputJSON)
+		return printTypewakeCheckedTrace(file.FileName(), line+1, int(col)+1, report, result, enclosing, outputJSON)
 	}
 	if ref == nil {
 		return typewakeUsageError("no type reference at that position")
@@ -320,7 +331,17 @@ type typewakeLimit struct {
 	Value  uint32 `json:"value"`
 }
 
-func typewakeCheckedLimits(program *compiler.Program, file *ast.SourceFile, position int, ref *ast.Node) []typewakeLimit {
+type typewakeProjectCheck struct {
+	limits      []typewakeLimit
+	diagnostics []typewakeCheckedDiagnostic
+}
+
+type typewakeCheckedDiagnostic struct {
+	typewakeDiagnostic
+	Source string `json:"source,omitempty"`
+}
+
+func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, position int, ref *ast.Node) typewakeProjectCheck {
 	type span struct{ start, end int }
 	type hit struct {
 		span
@@ -357,34 +378,61 @@ func typewakeCheckedLimits(program *compiler.Program, file *ast.SourceFile, posi
 		}
 	})
 
-	var limits []typewakeLimit
+	var report typewakeProjectCheck
 	for _, d := range program.GetSemanticDiagnostics(context.Background(), nil) {
-		if d.Code() != 2589 || !matches(d) {
+		if !matches(d) {
 			continue
 		}
+		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, d.Pos())
+		hasLimit := false
 		// A speculative or directive-suppressed guard is not an emitted diagnostic.
-		for _, guard := range []string{"instantiationDepth", "instantiationCount", "tailIterations"} {
-			if value, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
-				line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, d.Pos())
-				limits = append(limits, typewakeLimit{d.Code(), line + 1, int(col) + 1, guard, value})
+		if d.Code() == 2589 {
+			for _, guard := range []string{"instantiationDepth", "instantiationCount", "tailIterations"} {
+				if value, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
+					report.limits = append(report.limits, typewakeLimit{d.Code(), line + 1, int(col) + 1, guard, value})
+					hasLimit = true
+				}
 			}
 		}
+		if !hasLimit {
+			source := ""
+			if d.Code() == 2344 && 0 <= d.Pos() && d.Pos() < d.End() && d.End() <= len(file.Text()) && d.End()-d.Pos() <= 160 {
+				argument := file.Text()[d.Pos():d.End()]
+				if !strings.ContainsAny(argument, "\r\n") {
+					source = argument
+				}
+			}
+			report.diagnostics = append(report.diagnostics, typewakeCheckedDiagnostic{
+				typewakeDiagnostic: typewakeDiagnostic{
+					Code: d.Code(), Line: line + 1, Column: int(col) + 1,
+					Message: d.Localize(locale.Default), Details: typewakeDiagnostics(d.MessageChain()),
+				},
+				Source: source,
+			})
+		}
 	}
-	return limits
+	return report
 }
 
-func printTypewakeCheckedTrace(file string, line, column int, limits []typewakeLimit, result string, outputJSON bool) int {
+type typewakeIsolatedType struct {
+	Reference string `json:"reference"`
+	Result    string `json:"result"`
+}
+
+func printTypewakeCheckedTrace(file string, line, column int, report typewakeProjectCheck, result string, enclosing *typewakeIsolatedType, outputJSON bool) int {
 	if outputJSON {
 		out := struct {
-			SchemaVersion     int             `json:"schemaVersion"`
-			TypewakeVersion   string          `json:"typewakeVersion"`
-			TypeScriptVersion string          `json:"typescriptVersion"`
-			File              string          `json:"file"`
-			Line              int             `json:"line"`
-			Column            int             `json:"column"`
-			CheckedLimits     []typewakeLimit `json:"checkedLimits"`
-			IsolatedResult    string          `json:"isolatedResult,omitempty"`
-		}{1, typewakeVersion, typewakeCompilerVersion, file, line, column, limits, result}
+			SchemaVersion      int                         `json:"schemaVersion"`
+			TypewakeVersion    string                      `json:"typewakeVersion"`
+			TypeScriptVersion  string                      `json:"typescriptVersion"`
+			File               string                      `json:"file"`
+			Line               int                         `json:"line"`
+			Column             int                         `json:"column"`
+			CheckedLimits      []typewakeLimit             `json:"checkedLimits"`
+			CheckedDiagnostics []typewakeCheckedDiagnostic `json:"checkedDiagnostics,omitempty"`
+			IsolatedResult     string                      `json:"isolatedResult,omitempty"`
+			EnclosingIsolated  *typewakeIsolatedType       `json:"enclosingIsolated,omitempty"`
+		}{1, typewakeVersion, typewakeCompilerVersion, file, line, column, report.limits, report.diagnostics, result, enclosing}
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
 			return typewakeUsageError(err.Error())
@@ -392,16 +440,34 @@ func printTypewakeCheckedTrace(file string, line, column int, limits []typewakeL
 		return 0
 	}
 
-	if len(limits) == 0 {
-		fmt.Println("No TS2589 at the selected location in the project check.")
+	if len(report.limits) == 0 && len(report.diagnostics) == 0 {
+		fmt.Println("No project diagnostics at the selected location.")
 	}
-	for _, limit := range limits {
+	for _, limit := range report.limits {
 		fmt.Printf("TS2589 at %d:%d: %s reached %d\n", limit.Line, limit.Column, limit.Guard, limit.Value)
+	}
+	for _, d := range report.diagnostics {
+		if d.Source != "" && len(d.Details) == 1 {
+			reason := d.Details[0]
+			for len(reason.Details) == 1 {
+				reason = reason.Details[0]
+			}
+			if len(reason.Details) == 0 {
+				fmt.Printf("TS%d at %d:%d: Type argument %s fails its constraint.\n", d.Code, d.Line, d.Column, d.Source)
+				fmt.Println("  " + reason.Message)
+				continue
+			}
+		}
+		fmt.Printf("TS%d at %d:%d: %s\n", d.Code, d.Line, d.Column, d.Message)
+		printTypewakeDiagnostics(d.Details, "  ")
 	}
 	if result == "" {
 		result = "(unresolved)"
 	}
 	fmt.Printf("Isolated result: %s\n", result)
+	if enclosing != nil {
+		fmt.Printf("Enclosing %s in isolation: %s\n", enclosing.Reference, enclosing.Result)
+	}
 	return 0
 }
 
