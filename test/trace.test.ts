@@ -2006,3 +2006,24 @@ void test("shows where an instantiated intersection becomes never", () => {
     assert.equal(run.stderr, "");
   }
 });
+
+void test("expands a union result even when the checker names it after its alias", () => {
+  const file = join(fixtures, "trace-union", "index.ts");
+  const args = ["trace", `${file}:2:21`];
+  const plain = spawnSync(typewake, args, { encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /\bFinal\n  "bad" \| "fallback" \| "ok"\n/);
+
+  const json = spawnSync(typewake, [...args, "--json"], { encoding: "utf8" });
+  assert.equal(json.status, 0, json.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(json.stdout) as object, {
+    result: "Final",
+    expandedResult: '"bad" | "fallback" | "ok"',
+  });
+
+  const checked = spawnSync(typewake, [...args, "--check", "--json"], { encoding: "utf8" });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(checked.stdout) as object, {
+    isolatedResult: '"bad" | "fallback" | "ok"',
+  });
+});
