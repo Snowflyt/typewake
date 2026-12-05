@@ -234,6 +234,9 @@ func runTypewakeTrace(args []string, command string) int {
 			defer release()
 			if t := c.TypewakeTypeAtLocation(node); t != nil {
 				result = c.TypeToString(t)
+				if expanded := typewakeUnionMembers(c, t, result); expanded != "" {
+					result = expanded
+				}
 			}
 			if ref != nil && ref.Parent != nil && ref.Parent.Kind == ast.KindTypeReference &&
 				slices.ContainsFunc(report.diagnostics, func(d typewakeCheckedDiagnostic) bool { return d.Code == 2344 }) {
@@ -271,6 +274,7 @@ func runTypewakeTrace(args []string, command string) int {
 		return typewakeUsageError("no recorded decision at step " + strconv.FormatUint(whyID, 10))
 	}
 	source := scanner.GetTextOfNode(node)
+	expandedUnion := typewakeUnionMembers(c, t, result)
 	if outputJSON {
 		startLine, startCol := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
 		out := struct {
@@ -289,7 +293,7 @@ func runTypewakeTrace(args []string, command string) int {
 		}{
 			SchemaVersion: 1, TypewakeVersion: typewakeVersion, TypeScriptVersion: typewakeCompilerVersion,
 			File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
-			Source: source, Result: result, Events: events, Omitted: omitted,
+			Source: source, Result: result, ExpandedResult: expandedUnion, Events: events, Omitted: omitted,
 		}
 		if t.Flags()&checker.TypeFlagsObject != 0 {
 			switch {
@@ -316,6 +320,9 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 
 	fmt.Printf("%s → %s\n", source, result)
+	if expandedUnion != "" {
+		fmt.Printf("  %s\n", expandedUnion)
+	}
 	if interactive {
 		return replayTypewakeTrace(events, omitted, why)
 	}
@@ -412,6 +419,17 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 		}
 	}
 	return report
+}
+
+func typewakeUnionMembers(c *checker.Checker, t *checker.Type, name string) string {
+	if t.Flags()&checker.TypeFlagsUnion == 0 || t.Alias() == nil {
+		return ""
+	}
+	members := c.TypeToStringEx(t, nil, checker.TypeFormatFlagsInTypeAlias, nil)
+	if members == name {
+		return ""
+	}
+	return members
 }
 
 type typewakeIsolatedType struct {
