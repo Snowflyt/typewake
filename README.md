@@ -88,9 +88,9 @@ Use `typewake trace FILE:LINE:COLUMN --check` to see project diagnostics alongsi
 
 The check includes diagnostics at the selected position or inside the selected type reference. If that reference directly annotates a variable, the check also includes diagnostics on that variable’s name. Add `--json` for the compiler's full diagnostic messages and locations. At a rejected nested type argument, the output also shows the enclosing reference. For TS2589, `checkedLimits` gives the observed guard and counter.
 
-Checked inspection exits 0 when it completes, even when it finds a project error. Use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to capture individual conditional evaluations.
+Checked inspection exits 0 when it completes, even when it finds a project error. Use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to trace the isolated evaluation.
 
-Only conditional checks that actually run during this evaluation appear in the trace. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
+The trace shows conditional checks that run during this evaluation. It also shows intersections that collapse to `never` during instantiation when the trace observed a single source expression for that intersection. Use `--find never` to locate these steps. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
 
 ## Build from source
 

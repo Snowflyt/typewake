@@ -91,12 +91,13 @@ type typewakeComparison struct {
 }
 
 type typewakeCapture struct {
-	failed      map[uint64]typewakeComparison
-	explainStep uint64
-	active      uint64
-	steps       uint64
-	events      []TypewakeEvent
-	omitted     int
+	intersections map[*Type]*ast.Node
+	failed        map[uint64]typewakeComparison
+	explainStep   uint64
+	active        uint64
+	steps         uint64
+	events        []TypewakeEvent
+	omitted       int
 }
 
 func (c *Checker) TypewakeTypeAtLocation(node *ast.Node) *Type {
@@ -143,6 +144,41 @@ func (c *Checker) TypewakeDisplayCheck(event TypewakeEvent) string {
 		return event.Check
 	}
 	return c.TypeToString(event.checkType)
+}
+
+func (tr *typewakeCapture) recordIntersectionNode(t *Type, node *ast.Node) {
+	if tr.intersections == nil {
+		tr.intersections = make(map[*Type]*ast.Node)
+	}
+	if first, seen := tr.intersections[t]; !seen {
+		tr.intersections[t] = node
+	} else if first != node {
+		// A shared checker type cannot identify which source expression was instantiated.
+		tr.intersections[t] = nil
+	}
+}
+
+func (tr *typewakeCapture) collapsedIntersection(t *Type, parts []*Type, result *Type) {
+	node := tr.intersections[t]
+	if node == nil || slices.ContainsFunc(parts, func(part *Type) bool { return part.flags&TypeFlagsNever != 0 }) {
+		return
+	}
+	file := ast.GetSourceFileOfNode(node)
+	if file == nil {
+		return
+	}
+	inputs := make([]string, len(parts))
+	for i, part := range parts {
+		inputs[i] = typewakeType(part, 0)
+	}
+	tr.steps++
+	event := typewakeEvent{capture: tr, TypewakeEvent: TypewakeEvent{
+		Step: tr.steps, Parent: tr.active, Kind: "intersection-never", File: file.FileName(),
+		Line:  scanner.GetECMALineOfPosition(file, scanner.GetTokenPosOfNode(node, file, false)) + 1,
+		Check: strings.Join(inputs, " & "), Pattern: scanner.GetTextOfNode(node),
+		Result: typewakeType(result, 0), ResultID: uint64(result.id),
+	}}
+	event.emit()
 }
 
 func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int) {

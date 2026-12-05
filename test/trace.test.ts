@@ -11,6 +11,7 @@ type TraceEvent = {
   line: number;
   check?: string;
   infer?: Record<string, string>;
+  pattern?: string;
   result?: string;
 };
 
@@ -1948,4 +1949,60 @@ void test("checked trace separates an isolated type from a rejected constraint",
   const nested = select(8, lines[7].indexOf("Read<") + 1);
   assert.equal(nested.isolatedResult, '"z"');
   assert.deepEqual(nested.enclosingIsolated, { reference: "Outer", result: '"z"[]' });
+});
+
+void test("shows where an instantiated intersection becomes never", () => {
+  const dir = join(fixtures, "intersection");
+  function trace(line: number, column: number, ...options: string[]) {
+    const run = spawnSync(typewake, ["trace", `index.ts:${line}:${column}`, ...options], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout;
+  }
+
+  const wrong = JSON.parse(trace(2, 21, "--json")) as { result: string; events: TraceEvent[] };
+  assert.equal(wrong.result, "never");
+  const reduction = wrong.events.find((event) => event.kind === "intersection-never");
+  assert.ok(reduction);
+  assert.partialDeepStrictEqual(reduction, {
+    line: 1,
+    check: "number & string",
+    result: "never",
+    pattern: "T & string",
+  });
+  assert.match(
+    trace(2, 21, "--find", "never"),
+    /index\.ts:1: T & string with number & string reduced to never/,
+  );
+  assert.match(
+    trace(2, 21, "--why", String(reduction.step)),
+    /instantiated T & string as number & string at index\.ts:1/,
+  );
+
+  for (const [line, column, expected] of [
+    [3, 21, '"a"'],
+    [4, 28, "never"],
+  ] as const) {
+    const output = JSON.parse(trace(line, column, "--json")) as {
+      result: string;
+      events: TraceEvent[];
+    };
+    assert.equal(output.result, expected);
+    assert.ok(!output.events.some((event) => event.kind === "intersection-never"));
+  }
+
+  for (const [compiler, args] of [
+    [stock, []],
+    [typewake, ["tsc"]],
+  ] as const) {
+    const run = spawnSync(compiler, [...args, "--project", "tsconfig.json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stdout || run.stderr);
+    assert.equal(run.stdout, "");
+    assert.equal(run.stderr, "");
+  }
 });
