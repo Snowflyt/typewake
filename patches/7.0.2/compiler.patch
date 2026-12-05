@@ -203,7 +203,30 @@ diff --git a/checker.go b/checker.go
  		return c.errorType
  	}
  	index := c.findActiveMapper(m)
-@@ -24209,14 +24255,23 @@
+@@ -22161,7 +22207,11 @@
+ 			alias = c.instantiateTypeAlias(t.alias, m)
+ 		}
+ 		if source.flags&TypeFlagsIntersection != 0 {
+-			return c.getIntersectionTypeEx(newTypes, IntersectionFlagsNone, alias)
++			result := c.getIntersectionTypeEx(newTypes, IntersectionFlagsNone, alias)
++			if tr := c.typewake; tr != nil && result.flags&TypeFlagsNever != 0 {
++				tr.collapsedIntersection(source, newTypes, result)
++			}
++			return result
+ 		}
+ 		return c.getUnionTypeEx(newTypes, UnionReductionLiteral, alias, nil /*origin*/)
+ 	case flags&TypeFlagsIndex != 0:
+@@ -24141,6 +24191,9 @@
+ 		}
+ 		links.resolvedType = c.getIntersectionTypeEx(types, core.IfElse(noSupertypeReduction, IntersectionFlagsNoSupertypeReduction, 0), alias)
+ 	}
++	if tr := c.typewake; tr != nil && links.resolvedType.flags&TypeFlagsIntersection != 0 {
++		tr.recordIntersectionNode(links.resolvedType, node)
++	}
+ 	return links.resolvedType
+ }
+ 
+@@ -24209,14 +24262,23 @@
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
@@ -228,7 +251,7 @@ diff --git a/checker.go b/checker.go
  			return c.errorType
  		}
  		checkType := c.instantiateType(c.getActualTypeVariable(root.checkType), mapper)
-@@ -24235,6 +24290,7 @@
+@@ -24235,6 +24297,7 @@
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -236,7 +259,7 @@ diff --git a/checker.go b/checker.go
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24307,7 @@
+@@ -24251,6 +24314,7 @@
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -244,7 +267,7 @@ diff --git a/checker.go b/checker.go
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24258,7 +24315,10 @@
+@@ -24258,7 +24322,10 @@
  				// We don't want inferences from constraints as they may cause us to eagerly resolve the
  				// conditional type instead of deferring resolution. Also, we always want strict function
  				// types rules (i.e. proper contravariance) for inferences.
@@ -256,7 +279,7 @@ diff --git a/checker.go b/checker.go
  			}
  			// It's possible for 'infer T' type parameters to be given uninstantiated constraints when the
  			// those type parameters are used in type references (see getInferredTypeParameterConstraint). For
-@@ -24282,7 +24342,7 @@
+@@ -24282,7 +24349,7 @@
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -265,7 +288,7 @@ diff --git a/checker.go b/checker.go
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24351,19 @@
+@@ -24291,15 +24358,19 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -285,7 +308,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,6 +24373,7 @@
+@@ -24309,6 +24380,7 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -293,7 +316,7 @@ diff --git a/checker.go b/checker.go
  						continue
  					}
  				}
-@@ -24321,6 +24386,7 @@
+@@ -24321,6 +24393,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -301,7 +324,7 @@ diff --git a/checker.go b/checker.go
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,6 +24396,7 @@
+@@ -24330,6 +24403,7 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -309,7 +332,7 @@ diff --git a/checker.go b/checker.go
  					continue
  				}
  				result = c.instantiateType(trueType, trueMapper)
-@@ -24337,6 +24404,7 @@
+@@ -24337,6 +24411,7 @@
  			}
  		}
  		// Return a deferred type for a check that is neither definitely true nor definitely false
@@ -317,7 +340,7 @@ diff --git a/checker.go b/checker.go
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24414,9 @@
+@@ -24346,8 +24421,9 @@
  		break
  	}
  	if extraTypes != nil {

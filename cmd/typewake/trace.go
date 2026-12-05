@@ -84,7 +84,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "  --check         Show project diagnostics beside the isolated type result.")
 			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
 			fmt.Fprintln(out, "  --find TYPE     Show steps that display this exact type.")
-			fmt.Fprintln(out, "  --why STEP      Explain a comparison or inference by its printed step number.")
+			fmt.Fprintln(out, "  --why STEP      Inspect a recorded step by its printed step number.")
 			fmt.Fprintln(out, "  --interactive   Browse the trace at a prompt.")
 		}
 	}
@@ -264,7 +264,7 @@ func runTypewakeTrace(args []string, command string) int {
 	result := c.TypeToString(t)
 	if whyID != 0 {
 		for _, event := range events {
-			if event.Step == whyID && (event.Kind == "true" || event.Kind == "false" || event.Kind == "deferred") {
+			if event.Step == whyID && (event.Kind == "true" || event.Kind == "false" || event.Kind == "deferred" || event.Kind == "intersection-never") {
 				return printTypewakeWhy(event, why, outputJSON)
 			}
 		}
@@ -569,6 +569,9 @@ func printTypewakeEvents(c *checker.Checker, events []checker.TypewakeEvent, ali
 				priority = 2
 			}
 			seen[at] = true
+			if event.Kind == "intersection-never" {
+				priority = 0
+			}
 			if event.Kind == "true" {
 				for _, value := range event.Infer {
 					if find == "" || find == value {
@@ -610,6 +613,14 @@ func printTypewakeEvents(c *checker.Checker, events []checker.TypewakeEvent, ali
 }
 
 func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string, numbered bool) {
+	prefix := indent
+	if numbered {
+		prefix += fmt.Sprintf("#%d ", event.Step)
+	}
+	if event.Kind == "intersection-never" {
+		fmt.Printf("%s%s:%d: %s with %s reduced to %s\n", prefix, tspath.GetBaseFileName(event.File), event.Line, event.Pattern, event.Check, event.Result)
+		return
+	}
 	branch := event.Kind
 	if event.AlsoTrue && event.Kind == "false" {
 		branch = "true + false"
@@ -623,10 +634,6 @@ func printTypewakeStep(event, outcome checker.TypewakeEvent, indent string, numb
 	extends := event.Pattern
 	if event.Extends != "" && !strings.Contains(event.Extends, "#") && !strings.Contains(extends, "infer ") {
 		extends = event.Extends
-	}
-	prefix := indent
-	if numbered {
-		prefix += fmt.Sprintf("#%d ", event.Step)
 	}
 	fmt.Printf("%s%s (%s:%d): %s extends %s → %s\n", prefix, name, tspath.GetBaseFileName(event.File), event.Line, event.Check, extends, branch)
 	if event.Kind == "true" && len(event.Infer) != 0 {
@@ -807,7 +814,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(u
 }
 
 func typewakeStepHasValue(event, outcome checker.TypewakeEvent, value string) bool {
-	if value == event.Check || value == event.Extends || value == outcome.Result {
+	if value == event.Check || value == event.Extends || value == outcome.Result || value == event.Result {
 		return true
 	}
 	if event.Kind == "true" {
@@ -830,6 +837,9 @@ func printTypewakeOrigins(events []checker.TypewakeEvent, steps map[uint64]check
 		id, value = decision.ExtendsID, decision.Extends
 	case "result":
 		id, value = outcome.ResultID, outcome.Result
+		if decision.Kind == "intersection-never" {
+			id, value = decision.ResultID, decision.Result
+		}
 	default:
 		if decision.Kind == "true" {
 			id, value = decision.InferIDs[role], decision.Infer[role]
@@ -904,7 +914,9 @@ func typewakeDiagnostics(messages []*ast.Diagnostic) []typewakeDiagnostic {
 func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagnostic, outputJSON bool) int {
 	details := typewakeDiagnostics(why(event.Step))
 	note := ""
-	if len(details) == 0 && (len(event.InferCandidates) == 0 || event.Kind != "true") {
+	if event.Kind == "intersection-never" {
+		note = fmt.Sprintf("The checker instantiated %s as %s at %s:%d and reduced the intersection to %s.", event.Pattern, event.Check, tspath.GetBaseFileName(event.File), event.Line, event.Result)
+	} else if len(details) == 0 && (len(event.InferCandidates) == 0 || event.Kind != "true") {
 		note = "The checker has no failed comparison to explain at this step."
 		if event.Kind == "false" && !event.AlsoTrue {
 			note = "The checker rejected this comparison but did not provide a diagnostic."
