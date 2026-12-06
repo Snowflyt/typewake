@@ -181,19 +181,146 @@ func (tr *typewakeCapture) collapsedIntersection(t *Type, parts []*Type, result 
 	event.emit()
 }
 
-func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int) {
+func (c *Checker) typewakeInstantiateBranch(node *ast.Node, t *Type, mapper *TypeMapper) *Type {
+	if c.TypewakeLimit == nil {
+		return c.instantiateType(t, mapper)
+	}
+	c.typewakeLimitBranches = append(c.typewakeLimitBranches, node)
+	result := c.instantiateType(t, mapper)
+	c.typewakeLimitBranches = c.typewakeLimitBranches[:len(c.typewakeLimitBranches)-1]
+	return result
+}
+
+type typewakeInstantiationFrame struct {
+	t     *Type
+	alias *TypeAlias
+}
+
+type TypewakeInstantiationSite struct {
+	Type   string `json:"type"`
+	File   string `json:"file,omitempty"`
+	Line   int    `json:"line,omitzero"`
+	Column int    `json:"column,omitzero"`
+}
+
+type TypewakeInstantiationGroup struct {
+	Frames []TypewakeInstantiationSite `json:"frames"`
+	Repeat int                         `json:"repeat"`
+}
+
+type TypewakeInstantiationPath struct {
+	Outer   []TypewakeInstantiationGroup `json:"outer"`
+	Omitted int                          `json:"omitted,omitzero"`
+	Inner   []TypewakeInstantiationGroup `json:"inner,omitempty"`
+	Blocked TypewakeInstantiationSite    `json:"blocked"`
+}
+
+func typewakeInstantiationSymbol(t *Type) *ast.Symbol {
+	if t.symbol != nil {
+		return t.symbol
+	}
+	return t.alias.Symbol()
+}
+
+func typewakeInstantiationSite(frame typewakeInstantiationFrame) (site TypewakeInstantiationSite) {
+	t := frame.t
+	symbol := frame.alias.Symbol()
+	if symbol == nil {
+		symbol = t.alias.Symbol()
+	}
+	if symbol == nil && t.flags&TypeFlagsConditional != 0 {
+		symbol = t.AsConditionalType().root.alias.Symbol()
+	}
+	if symbol == nil {
+		symbol = t.symbol
+	}
+	if symbol != nil {
+		site.Type = symbol.Name
+	}
+	if t.flags&TypeFlagsIndexedAccess != 0 {
+		indexed := t.AsIndexedAccessType()
+		symbol = typewakeInstantiationSymbol(indexed.objectType)
+		object, key := "<type>", "<key>"
+		if symbol != nil {
+			object = symbol.Name
+		}
+		if index := typewakeInstantiationSymbol(indexed.indexType); index != nil {
+			key = index.Name
+		}
+		site.Type = object + "[" + key + "]"
+	}
+	var node *ast.Node
+	if symbol != nil && len(symbol.Declarations) != 0 {
+		node = symbol.Declarations[0]
+	}
+	if site.Type == "" {
+		if t.flags&TypeFlagsConditional != 0 {
+			site.Type = "conditional type"
+			node = t.AsConditionalType().root.node.AsNode()
+		} else {
+			site.Type = "(unnamed type)"
+		}
+	}
+	if node != nil {
+		if file := ast.GetSourceFileOfNode(node); file != nil {
+			pos := scanner.GetTokenPosOfNode(node, file, false)
+			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
+			site.File, site.Line, site.Column = file.FileName(), line+1, int(col)+1
+		}
+	}
+	return site
+}
+
+func typewakeInstantiationPath(stack []typewakeInstantiationFrame, blocked typewakeInstantiationFrame) TypewakeInstantiationPath {
+	var groups []TypewakeInstantiationGroup
+	for i := 0; i < len(stack); {
+		width, repeat := 1, 1
+		for n := 1; n <= 4 && i+2*n <= len(stack); n++ {
+			k := 1
+			for i+(k+1)*n <= len(stack) && slices.Equal(stack[i:i+n], stack[i+k*n:i+(k+1)*n]) {
+				k++
+			}
+			if (k-1)*n > (repeat-1)*width {
+				width, repeat = n, k
+			}
+		}
+		frames := make([]TypewakeInstantiationSite, width)
+		for j := range frames {
+			frames[j] = typewakeInstantiationSite(stack[i+j])
+		}
+		groups = append(groups, TypewakeInstantiationGroup{Frames: frames, Repeat: repeat})
+		i += width * repeat
+	}
+	path := TypewakeInstantiationPath{Outer: groups, Blocked: typewakeInstantiationSite(blocked)}
+	if len(groups) > 12 {
+		path.Outer, path.Inner = groups[:6], groups[len(groups)-6:]
+		for _, group := range groups[6 : len(groups)-6] {
+			path.Omitted += len(group.Frames) * group.Repeat
+		}
+	}
+	return path
+}
+
+func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int, blocked typewakeInstantiationFrame) {
 	if c.TypewakeLimit == nil {
 		return
 	}
 	if tail != 0 {
-		c.TypewakeLimit(d, "tailIterations", uint32(tail))
+		c.TypewakeLimit(d, "tailIterations", uint32(tail), c.typewakeLimitBranches, nil)
 		return
 	}
+	path := func() TypewakeInstantiationPath {
+		var stack []typewakeInstantiationFrame
+		if c.instantiationDepth != 0 {
+			stack = c.typewakeInstantiationFrames[:c.instantiationDepth]
+		}
+		return typewakeInstantiationPath(stack, blocked)
+	}
 	if c.instantiationDepth == 100 {
-		c.TypewakeLimit(d, "instantiationDepth", c.instantiationDepth)
+		c.TypewakeLimit(d, "instantiationDepth", c.instantiationDepth, c.typewakeLimitBranches, path)
 	}
 	if c.instantiationCount >= 5_000_000 {
-		c.TypewakeLimit(d, "instantiationCount", c.instantiationCount)
+		c.TypewakeLimit(d, "instantiationCount", c.instantiationCount, c.typewakeLimitBranches, path)
 	}
 }
 
@@ -427,8 +554,8 @@ type TypewakeOverload struct {
 	Signature string `json:"signature"`
 	Relation  string `json:"relation"`
 	File      string `json:"file,omitempty"`
-	Line      int    `json:"line,omitempty"`
-	Column    int    `json:"column,omitempty"`
+	Line      int    `json:"line,omitzero"`
+	Column    int    `json:"column,omitzero"`
 }
 
 type TypewakeCall struct {
