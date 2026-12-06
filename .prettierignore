@@ -1,3 +1,6 @@
 /.work/
 /dist/
 /LICENSES/
+
+# The constraint test probes two references on the same line.
+/test/fixtures/checked-constraint/index.ts

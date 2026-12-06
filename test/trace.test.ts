@@ -371,7 +371,10 @@ void test("shows typewake help and the pinned compiler version", () => {
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
   assert.match(traceHelp.stderr + traceHelp.stdout, /-json/);
-  assert.match(traceHelp.stdout, /--check\s+Show project diagnostics beside the isolated type result/);
+  assert.match(
+    traceHelp.stdout,
+    /--check\s+Show project diagnostics beside the isolated type result/,
+  );
   assert.match(traceHelp.stdout, /--why STEP.*printed step number/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
@@ -449,7 +452,7 @@ void test("explains the checker diagnostic from a failed conditional comparison"
     assert.ok(failed);
     const display = traceAt(fragment);
     assert.equal(display.status, 0, display.stderr);
-    assert.match(display.stdout, new RegExp(`#${failed.step} AcceptsRequest`));
+    assert.match(display.stdout, new RegExp(`#${String(failed.step)} AcceptsRequest`));
     assert.doesNotMatch(display.stdout, /Object#[0-9]/);
     const explanation = traceAt(fragment, "--why", String(failed.step), "--json");
     assert.equal(explanation.status, 0, explanation.stderr);
@@ -541,16 +544,15 @@ void test("records the argument and inferred binding from the rejected attempt",
     },
   );
 
-  const display = spawnSync(
-    typewake,
-    ["call", "call.ts:15:23", "--project", "call-project.json"],
-    { cwd: fixtures, encoding: "utf8" },
-  );
+  const display = spawnSync(typewake, ["call", "call.ts:15:23", "--project", "call-project.json"], {
+    cwd: fixtures,
+    encoding: "utf8",
+  });
   if (display.error) throw display.error;
   assert.equal(display.status, 0, display.stderr);
   assert.match(
     display.stdout,
-    /^request\("x", data\)\n  rejected argument 2 at 15:23: data\n    actual: +\{ value: number; \}\n    expected: undefined\n/,
+    /^request\("x", data\)\n {2}rejected argument 2 at 15:23: data\n {4}actual: +\{ value: number; \}\n {4}expected: undefined\n/,
   );
   assert.match(display.stdout, /T = string \(from the expected return type\)/);
   assert.match(display.stdout, /return type after error: Promise<string>/);
@@ -1070,7 +1072,11 @@ void test("checks project recursion limits without warming them with the isolate
       ...trace,
       branches: trace.checkedLimits[0]?.branches,
       checkedLimits: trace.checkedLimits.map(({ code, line, column, guard, value }) => ({
-        code, line, column, guard, value,
+        code,
+        line,
+        column,
+        guard,
+        value,
       })),
     };
   }
@@ -1133,9 +1139,11 @@ void test("checks project recursion limits without warming them with the isolate
     }
 
     if (alias === "Head" && guard) {
-      assert.ok(trace.branches?.[0]?.file.endsWith("case.ts"));
-      assert.equal(trace.branches[0].line, 1);
-      assert.equal(trace.branches[0].source, head.split(" ? ")[1].split(" : ")[0]);
+      const branch = trace.branches?.[0];
+      assert.ok(branch);
+      assert.ok(branch.file.endsWith("case.ts"));
+      assert.equal(branch.line, 1);
+      assert.equal(branch.source, head.split(" ? ")[1].split(" : ")[0]);
       lines[3] = 'type Fine = Head<"">; ' + source;
       writeFileSync(join(dir, "case.ts"), lines.join("\n"));
       assert.deepEqual(check("case.ts", 4, 13).checkedLimits, []);
@@ -1161,7 +1169,7 @@ void test("checks project recursion limits without warming them with the isolate
       assert.equal(run.status, 0, run.stderr);
       assert.match(
         run.stdout,
-        /case\.ts:2:14: TS2589: reached the local budget of 5000000 type instantiations\n  Active type instantiations \(outermost first\):\n/,
+        /case\.ts:2:14: TS2589: reached the local budget of 5000000 type instantiations\n {2}Active type instantiations \(outermost first\):\n/,
       );
       assert.match(run.stdout, /Blocked: /);
       assert.match(run.stdout, /case\.ts:1:81 {2}Split<R,/);
@@ -1340,7 +1348,7 @@ const control = function whyNot(value, other) {
     [6, [7023]],
     [14, []],
   ] as const) {
-    const args = ["call", `${input}:${line}:12`, "--project", config];
+    const args = ["call", `${input}:${String(line)}:12`, "--project", config];
     const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     const trace = JSON.parse(run.stdout) as {
@@ -1424,31 +1432,46 @@ const passed: Target = right;
   );
 
   function unionAt(line: number, withColumn = false) {
-    const run = spawnSync(typewake, ["relation", `${input}:${line}${withColumn ? ":7" : ""}`, "--json"], {
-      cwd: dir,
-      encoding: "utf8",
-    });
+    const run = spawnSync(
+      typewake,
+      ["relation", `${input}:${String(line)}${withColumn ? ":7" : ""}`, "--json"],
+      {
+        cwd: dir,
+        encoding: "utf8",
+      },
+    );
     assert.equal(run.status, 0, run.stderr);
     const { unions } = JSON.parse(run.stdout) as {
       unions?: {
         outcome: string;
-        arms: { type: string; label?: string; outcome: string; rejection?: { path: string[]; source?: string; target?: string } }[];
+        arms: {
+          type: string;
+          label?: string;
+          outcome: string;
+          rejection?: { path: string[]; source?: string; target?: string };
+        }[];
         diagnosticType?: string;
         diagnosticRule?: string;
       }[];
     };
     assert.ok(unions);
     assert.equal(unions.length, 1);
-    return unions[0]!;
+    return unions[0];
   }
 
   const failed = unionAt(6);
   assert.deepEqual(unionAt(6, true), failed);
-  assert.deepEqual(failed.arms.map((arm) => arm.label), ['kind: "a"', 'kind: "b"']);
+  assert.deepEqual(
+    failed.arms.map((arm) => arm.label),
+    ['kind: "a"', 'kind: "b"'],
+  );
   assert.equal(failed.outcome, "rejected");
   assert.deepEqual(
     failed.arms.map(({ type, outcome }) => [type, outcome]),
-    [["A", "rejected"], ["B", "rejected"]],
+    [
+      ["A", "rejected"],
+      ["B", "rejected"],
+    ],
   );
   assert.deepEqual(failed.arms[1]?.rejection?.path, ["value"]);
   assert.equal(failed.diagnosticType, "B");
@@ -1498,11 +1521,14 @@ const good: A | B = right;
     [5, "rejected", ["block", "cb", "this", "x"]],
     [6, "accepted", undefined],
   ] as const) {
-    const args = ["relation", `${input}:${line}:7`, "--project", config, "--json"];
+    const args = ["relation", `${input}:${String(line)}:7`, "--project", config, "--json"];
     const run = spawnSync(typewake, args, { cwd: dir, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     const report = JSON.parse(run.stdout) as {
-      unions: { outcome: string; arms: { type: string; rejection?: { path: string[]; source?: string; target?: string } }[] }[];
+      unions: {
+        outcome: string;
+        arms: { type: string; rejection?: { path: string[]; source?: string; target?: string } }[];
+      }[];
     };
     assert.equal(report.unions[0]?.outcome, outcome);
     assert.deepEqual(report.unions[0]?.arms.find((arm) => arm.type === "A")?.rejection?.path, path);
@@ -1517,7 +1543,9 @@ const good: A | B = right;
 
 void test("flow follows a loop cache hit back to the earlier check", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "typewake-flow-loop-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const config = join(dir, "tsconfig.json");
 
   function flow(file: string, location: string) {
@@ -1587,7 +1615,11 @@ void test("flow follows a loop cache hit back to the earlier check", (t) => {
     ["loop-cache-read", 3, 1, "string | true", 7, 33],
   ]);
 
-  for (const [file, exit] of [[original, 0], [control, 1], [normal, 0]] as const) {
+  for (const [file, exit] of [
+    [original, 0],
+    [control, 1],
+    [normal, 0],
+  ] as const) {
     const patched = compile(typewake, ["--noEmit", file]);
     const plain = compile(stock, ["--noEmit", file]);
     assert.equal(patched.status, plain.status, file);
@@ -1606,7 +1638,7 @@ void test("flow shows a repeated recursive assignment once", () => {
 
   const json = spawnSync(typewake, [...args, "--json"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(json.status, 0, json.stderr);
-  const report: { steps: { assigned: string; result: string }[] } = JSON.parse(json.stdout);
+  const report = JSON.parse(json.stdout) as { steps: { assigned: string; result: string }[] };
   assert.equal(report.steps.length, 1);
   assert.equal(report.steps[0].assigned, "any");
   assert.equal(report.steps[0].result, "string | false");
@@ -1614,7 +1646,9 @@ void test("flow shows a repeated recursive assignment once", () => {
 
 void test("call shows the return inference cycle through a union assignment", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "typewake-return-cycle-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const original = readFileSync(join(fixtures, "flow-recursive.js"), "utf8");
   const config = readFileSync(join(fixtures, "flow-recursive-project.json"), "utf8");
   writeFileSync(join(dir, "tsconfig.json"), config);
@@ -1623,9 +1657,16 @@ void test("call shows the return inference cycle through a union assignment", (t
   for (const [source, returns, cycle] of [
     [original, "any", true],
     [original.replace("  /** @type {string | false} */", ""), "string", false],
-    [original.replace("  /** @type {string | false} */", "  /** @type {string} */"), "string", false],
     [
-      original.replace("const compare = function", "const compare = /** @returns {string | false} */ function"),
+      original.replace("  /** @type {string | false} */", "  /** @type {string} */"),
+      "string",
+      false,
+    ],
+    [
+      original.replace(
+        "const compare = function",
+        "const compare = /** @returns {string | false} */ function",
+      ),
       "string | false",
       false,
     ],
@@ -1638,14 +1679,19 @@ void test("call shows the return inference cycle through a union assignment", (t
     assert.equal(json.status, 0, json.stderr);
     const report = JSON.parse(json.stdout) as { returnType: string; returnCycle?: unknown };
     assert.equal(report.returnType, returns);
-    assert.deepEqual(report.returnCycle, cycle ? {
-      variable: "answer",
-      declaredType: "string | false",
-      readLine: 7,
-      readColumn: 10,
-      assignmentLine: 6,
-      assignmentColumn: 3,
-    } : undefined);
+    assert.deepEqual(
+      report.returnCycle,
+      cycle
+        ? {
+            variable: "answer",
+            declaredType: "string | false",
+            readLine: 7,
+            readColumn: 10,
+            assignmentLine: 6,
+            assignmentColumn: 3,
+          }
+        : undefined,
+    );
     const plain = spawnSync(typewake, ["call", location], { cwd: dir, encoding: "utf8" });
     assert.equal(plain.status, 0, plain.stderr);
     assert.equal(plain.stdout.includes("return inference cycle:"), cycle);
@@ -1662,7 +1708,9 @@ void test("call shows the return inference cycle through a union assignment", (t
 
 void test("call accepts the TS7023 diagnostic location and follows the recorded call", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "typewake-call-diagnostic-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const original = readFileSync(join(fixtures, "flow-recursive.js"), "utf8");
   const config = readFileSync(join(fixtures, "flow-recursive-project.json"), "utf8");
   writeFileSync(join(dir, "tsconfig.json"), config);
@@ -1671,7 +1719,10 @@ void test("call accepts the TS7023 diagnostic location and follows the recorded 
   writeFileSync(file, source);
   const diagnosticLocation = "flow-recursive.js:2:26";
 
-  const compiler = spawnSync(typewake, ["tsc", "--pretty", "false"], { cwd: dir, encoding: "utf8" });
+  const compiler = spawnSync(typewake, ["tsc", "--pretty", "false"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
   assert.equal(compiler.status, 1);
   assert.match(compiler.stdout, /flow-recursive\.js\(2,26\): error TS7023/);
 
@@ -1685,7 +1736,11 @@ void test("call accepts the TS7023 diagnostic location and follows the recorded 
     encoding: "utf8",
   });
   assert.equal(json.status, 0, json.stderr);
-  const report = JSON.parse(json.stdout) as { line: number; column: number; enclosingDiagnostics: { code: number }[] };
+  const report = JSON.parse(json.stdout) as {
+    line: number;
+    column: number;
+    enclosingDiagnostics: { code: number }[];
+  };
   assert.deepEqual([report.line, report.column], [7, 12]);
   assert.equal(report.enclosingDiagnostics[0].code, 7023);
 
@@ -1724,7 +1779,7 @@ void test("explains retained conditional inference candidates at signature posit
   ] as const) {
     const args = [
       "trace",
-      `conditional-signature.ts:${line}:${column}`,
+      `conditional-signature.ts:${String(line)}:${String(column)}`,
       "--project",
       "conditional-signature-project.json",
     ];
@@ -1739,7 +1794,7 @@ void test("explains retained conditional inference candidates at signature posit
       encoding: "utf8",
     });
     assert.equal(why.status, 0, why.stderr);
-    assert.deepEqual(JSON.parse(why.stdout).inferCandidates, [
+    assert.deepEqual((JSON.parse(why.stdout) as { inferCandidates?: unknown }).inferCandidates, [
       { parameter: "T", binding, type: binding, position },
     ]);
   }
@@ -1747,7 +1802,9 @@ void test("explains retained conditional inference candidates at signature posit
 
 void test("call points to the initializer of an inferred callback on error", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "typewake-callback-source-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const file = join(dir, "example.ts");
   writeFileSync(
     file,
@@ -1773,10 +1830,13 @@ use(42);
     [11, { line: 10, column: 15, source: 'make("another")' }],
   ] as const;
   for (const [line, target] of cases) {
-    const args = ["call", file + ":" + line + ":3"];
+    const args = ["call", `${file}:${String(line)}:3`];
     const json = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
     assert.equal(json.status, 0, json.stderr);
-    assert.deepEqual(JSON.parse(json.stdout).calleeInitializer, target);
+    assert.deepEqual(
+      (JSON.parse(json.stdout) as { calleeInitializer?: unknown }).calleeInitializer,
+      target,
+    );
   }
   const plain = spawnSync(typewake, ["call", "example.ts:5:5"], { cwd: dir, encoding: "utf8" });
   assert.equal(plain.status, 0, plain.stderr);
@@ -1849,7 +1909,7 @@ choose({})
     [5, 2, "subtype", "(x: { key: string; }): number"],
     [6, 2, "assignable", "(x: { key: string; }): number"],
   ] as const) {
-    const args = ["call", `select.ts:${site}:8`];
+    const args = ["call", `select.ts:${String(site)}:8`];
     const run = spawnSync(typewake, [...args, "--json"], { cwd: dir, encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     const trace = JSON.parse(run.stdout) as {
@@ -1872,7 +1932,7 @@ choose({})
     const check = relation === "assignable" ? "assignability" : relation;
     assert.ok(
       display.stdout.includes(
-        `selected overload (${check} check): ${signature} at select.ts:${declaration}:1`,
+        `selected overload (${check} check): ${signature} at select.ts:${String(declaration)}:1`,
       ),
       display.stdout,
     );
@@ -1886,7 +1946,10 @@ choose({})
     selectedOverload?: unknown;
     diagnostics: { code: number }[];
   };
-  assert.deepEqual(trace.diagnostics.map(({ code }) => code), [2769]);
+  assert.deepEqual(
+    trace.diagnostics.map(({ code }) => code),
+    [2769],
+  );
   assert.equal(trace.selectedOverload, undefined);
 
   const compileArgs = ["--noEmit", input];
@@ -1953,9 +2016,13 @@ void test("checked trace separates an isolated type from a rejected constraint",
   const file = join(fixtures, "checked-constraint", "index.ts");
   const lines = readFileSync(file, "utf8").split("\n");
   function select(line: number, column: number) {
-    const run = spawnSync(typewake, ["trace", `${file}:${line}:${column}`, "--check", "--json"], {
-      encoding: "utf8",
-    });
+    const run = spawnSync(
+      typewake,
+      ["trace", `${file}:${String(line)}:${String(column)}`, "--check", "--json"],
+      {
+        encoding: "utf8",
+      },
+    );
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout) as {
       checkedDiagnostics?: { code: number; column: number; details?: unknown }[];
@@ -1977,11 +2044,11 @@ void test("checked trace separates an isolated type from a rejected constraint",
 
   const plain = spawnSync(
     typewake,
-    ["trace", `${file}:3:${lines[2].lastIndexOf("Read<") + 6}`, "--check"],
+    ["trace", `${file}:3:${String(lines[2].lastIndexOf("Read<") + 6)}`, "--check"],
     { encoding: "utf8" },
   );
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stdout, /Type argument \{ value: "x  y" \} fails its constraint/);
+  assert.match(plain.stdout, /Type argument \{ value: "x {2}y" \} fails its constraint/);
 
   const suppressed = select(5, lines[4].indexOf("Read<") + 1);
   assert.equal(suppressed.isolatedResult, '"y"');
@@ -1995,10 +2062,14 @@ void test("checked trace separates an isolated type from a rejected constraint",
 void test("shows where an instantiated intersection becomes never", () => {
   const dir = join(fixtures, "intersection");
   function trace(line: number, column: number, ...options: string[]) {
-    const run = spawnSync(typewake, ["trace", `index.ts:${line}:${column}`, ...options], {
-      cwd: dir,
-      encoding: "utf8",
-    });
+    const run = spawnSync(
+      typewake,
+      ["trace", `index.ts:${String(line)}:${String(column)}`, ...options],
+      {
+        cwd: dir,
+        encoding: "utf8",
+      },
+    );
     assert.equal(run.status, 0, run.stderr);
     return run.stdout;
   }
@@ -2053,7 +2124,7 @@ void test("expands a union result even when the checker names it after its alias
   const args = ["trace", `${file}:2:21`];
   const plain = spawnSync(typewake, args, { encoding: "utf8" });
   assert.equal(plain.status, 0, plain.stderr);
-  assert.match(plain.stdout, /\bFinal\n  "bad" \| "fallback" \| "ok"\n/);
+  assert.match(plain.stdout, /\bFinal\n {2}"bad" \| "fallback" \| "ok"\n/);
 
   const json = spawnSync(typewake, [...args, "--json"], { encoding: "utf8" });
   assert.equal(json.status, 0, json.stderr);
@@ -2080,7 +2151,9 @@ void test("project check distinguishes a valid HeadPart result from the same dis
       "  : never) extends infer R extends Part ? R : never;",
     ].join("\n");
     for (const size of [96, 97]) {
-      const tuple = Array.from({ length: size }, (_, index) => `p${index}: number`).join(", ");
+      const tuple = Array.from({ length: size }, (_, index) => `p${String(index)}: number`).join(
+        ", ",
+      );
       writeFileSync(join(dir, "example.ts"), `${definition}\ntype R = HeadPart<[${tuple}]>;\n`);
       const args = ["--noEmit", "--strict", "--pretty", "false", "example.ts"];
       const plain = spawnSync(stock, args, { cwd: dir, encoding: "utf8" });
@@ -2095,7 +2168,7 @@ void test("project check distinguishes a valid HeadPart result from the same dis
       });
       assert.equal(run.status, 0, run.stderr);
       const trace = JSON.parse(run.stdout) as {
-        checkedLimits: Array<{
+        checkedLimits: {
           code: number;
           guard?: string;
           value?: number;
@@ -2105,7 +2178,7 @@ void test("project check distinguishes a valid HeadPart result from the same dis
               repeat: number;
             }[];
           };
-        }>;
+        }[];
         isolatedResult?: string;
       };
       assert.equal(trace.isolatedResult, "[p0: number]");
