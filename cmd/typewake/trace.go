@@ -331,11 +331,21 @@ func runTypewakeTrace(args []string, command string) int {
 }
 
 type typewakeLimit struct {
-	Code   int32  `json:"code"`
+	Code              int32                              `json:"code"`
+	Line              int                                `json:"line"`
+	Column            int                                `json:"column"`
+	Guard             string                             `json:"guard,omitempty"`
+	Value             uint32                             `json:"value,omitzero"`
+	Branches          []typewakeLimitBranch              `json:"branches,omitempty"`
+	InstantiationPath *checker.TypewakeInstantiationPath `json:"instantiationPath,omitempty"`
+	OmittedBranches   int                                `json:"omittedBranches,omitzero"`
+}
+
+type typewakeLimitBranch struct {
+	File   string `json:"file"`
 	Line   int    `json:"line"`
 	Column int    `json:"column"`
-	Guard  string `json:"guard"`
-	Value  uint32 `json:"value"`
+	Source string `json:"source"`
 }
 
 type typewakeProjectCheck struct {
@@ -354,7 +364,13 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 		span
 		guard string
 	}
-	observed := make(map[hit]uint32)
+	type observation struct {
+		value    uint32
+		branches []*ast.Node
+		omitted  int
+		path     *checker.TypewakeInstantiationPath
+	}
+	observed := make(map[hit]observation)
 	// A variable assignment can report on the binding rather than its annotation.
 	// Match only that name, never the whole declaration, initializer, or source line.
 	var name *ast.Node
@@ -375,48 +391,88 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 	}
 	var mu sync.Mutex
 	program.ForEachCheckerParallel(func(_ int, c *checker.Checker) {
-		c.TypewakeLimit = func(d *ast.Diagnostic, guard string, value uint32) {
+		c.TypewakeLimit = func(d *ast.Diagnostic, guard string, value uint32, branches []*ast.Node, path func() checker.TypewakeInstantiationPath) {
 			if !matches(d) {
 				return
 			}
 			mu.Lock()
-			observed[hit{span{d.Pos(), d.End()}, guard}] = value
+			key := hit{span{d.Pos(), d.End()}, guard}
+			if _, exists := observed[key]; !exists {
+				const maxBranches = 6
+				event := observation{value: value}
+				if path != nil {
+					result := path()
+					event.path = &result
+				}
+				var previous *ast.Node
+				for _, branch := range branches {
+					if previous == branch {
+						continue
+					}
+					previous = branch
+					if len(event.branches) == maxBranches {
+						event.omitted++
+						continue
+					}
+					event.branches = append(event.branches, branch)
+				}
+				observed[key] = event
+			}
 			mu.Unlock()
 		}
 	})
 
-	var report typewakeProjectCheck
+	report := typewakeProjectCheck{limits: []typewakeLimit{}}
 	for _, d := range program.GetSemanticDiagnostics(context.Background(), nil) {
 		if !matches(d) {
 			continue
 		}
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, d.Pos())
-		hasLimit := false
 		// A speculative or directive-suppressed guard is not an emitted diagnostic.
 		if d.Code() == 2589 {
+			before := len(report.limits)
 			for _, guard := range []string{"instantiationDepth", "instantiationCount", "tailIterations"} {
-				if value, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
-					report.limits = append(report.limits, typewakeLimit{d.Code(), line + 1, int(col) + 1, guard, value})
-					hasLimit = true
+				if event, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
+					limit := typewakeLimit{
+						Code: d.Code(), Line: line + 1, Column: int(col) + 1, Guard: guard,
+						Value: event.value, OmittedBranches: event.omitted, InstantiationPath: event.path,
+					}
+					for _, branch := range event.branches {
+						sourceFile := ast.GetSourceFileOfNode(branch)
+						if sourceFile == nil {
+							continue
+						}
+						pos := scanner.GetTokenPosOfNode(branch, sourceFile, false)
+						line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, pos)
+						source := scanner.GetTextOfNode(branch)
+						runes := []rune(source)
+						if len(runes) > 160 {
+							source = string(runes[:160]) + "…"
+						}
+						limit.Branches = append(limit.Branches, typewakeLimitBranch{sourceFile.FileName(), line + 1, int(col) + 1, source})
+					}
+					report.limits = append(report.limits, limit)
 				}
 			}
-		}
-		if !hasLimit {
-			source := ""
-			if d.Code() == 2344 && 0 <= d.Pos() && d.Pos() < d.End() && d.End() <= len(file.Text()) && d.End()-d.Pos() <= 160 {
-				argument := file.Text()[d.Pos():d.End()]
-				if !strings.ContainsAny(argument, "\r\n") {
-					source = argument
-				}
+			if len(report.limits) == before {
+				report.limits = append(report.limits, typewakeLimit{Code: d.Code(), Line: line + 1, Column: int(col) + 1})
 			}
-			report.diagnostics = append(report.diagnostics, typewakeCheckedDiagnostic{
-				typewakeDiagnostic: typewakeDiagnostic{
-					Code: d.Code(), Line: line + 1, Column: int(col) + 1,
-					Message: d.Localize(locale.Default), Details: typewakeDiagnostics(d.MessageChain()),
-				},
-				Source: source,
-			})
+			continue
 		}
+		source := ""
+		if d.Code() == 2344 && 0 <= d.Pos() && d.Pos() < d.End() && d.End() <= len(file.Text()) && d.End()-d.Pos() <= 160 {
+			argument := file.Text()[d.Pos():d.End()]
+			if !strings.ContainsAny(argument, "\r\n") {
+				source = argument
+			}
+		}
+		report.diagnostics = append(report.diagnostics, typewakeCheckedDiagnostic{
+			typewakeDiagnostic: typewakeDiagnostic{
+				Code: d.Code(), Line: line + 1, Column: int(col) + 1,
+				Message: d.Localize(locale.Default), Details: typewakeDiagnostics(d.MessageChain()),
+			},
+			Source: source,
+		})
 	}
 	return report
 }
@@ -462,7 +518,28 @@ func printTypewakeCheckedTrace(file string, line, column int, report typewakePro
 		fmt.Println("No project diagnostics at the selected location.")
 	}
 	for _, limit := range report.limits {
-		fmt.Printf("TS2589 at %d:%d: %s reached %d\n", limit.Line, limit.Column, limit.Guard, limit.Value)
+		switch limit.Guard {
+		case "instantiationDepth":
+			fmt.Printf("%s:%d:%d: TS2589: reached a depth of %d nested type instantiations\n", file, limit.Line, limit.Column, limit.Value)
+		case "instantiationCount":
+			fmt.Printf("%s:%d:%d: TS2589: reached the local budget of %d type instantiations\n", file, limit.Line, limit.Column, limit.Value)
+		case "tailIterations":
+			fmt.Printf("%s:%d:%d: TS2589: reached %d tail iterations in a conditional type\n", file, limit.Line, limit.Column, limit.Value)
+		default:
+			fmt.Printf("%s:%d:%d: TS2589: checker limit was not recorded\n", file, limit.Line, limit.Column)
+		}
+		if limit.InstantiationPath != nil {
+			printTypewakeInstantiationPath(*limit.InstantiationPath)
+		}
+		if len(limit.Branches) != 0 {
+			fmt.Println("  Active conditional branches (outermost first):")
+		}
+		for _, branch := range limit.Branches {
+			fmt.Printf("    %s:%d:%d  %s\n", branch.File, branch.Line, branch.Column, branch.Source)
+		}
+		if limit.OmittedBranches != 0 {
+			fmt.Printf("    … %d more branches\n", limit.OmittedBranches)
+		}
 	}
 	for _, d := range report.diagnostics {
 		if d.Source != "" && len(d.Details) == 1 {
@@ -487,6 +564,36 @@ func printTypewakeCheckedTrace(file string, line, column int, report typewakePro
 		fmt.Printf("Enclosing %s in isolation: %s\n", enclosing.Reference, enclosing.Result)
 	}
 	return 0
+}
+
+func printTypewakeInstantiationPath(path checker.TypewakeInstantiationPath) {
+	site := func(frame checker.TypewakeInstantiationSite) string {
+		if frame.File == "" {
+			return frame.Type
+		}
+		return fmt.Sprintf("%s (%s:%d:%d)", frame.Type, frame.File, frame.Line, frame.Column)
+	}
+	printGroups := func(groups []checker.TypewakeInstantiationGroup) {
+		for _, group := range groups {
+			parts := make([]string, 0, len(group.Frames))
+			for _, frame := range group.Frames {
+				parts = append(parts, site(frame))
+			}
+			label := strings.Join(parts, " → ")
+			if group.Repeat > 1 {
+				fmt.Printf("    [%s] ×%d\n", label, group.Repeat)
+			} else {
+				fmt.Printf("    %s\n", label)
+			}
+		}
+	}
+	fmt.Println("  Active type instantiations (outermost first):")
+	printGroups(path.Outer)
+	if path.Omitted != 0 {
+		fmt.Printf("    … %d middle frames omitted\n", path.Omitted)
+	}
+	printGroups(path.Inner)
+	fmt.Printf("    Blocked: %s\n", site(path.Blocked))
 }
 
 func typewakeUsageError(message string) int {

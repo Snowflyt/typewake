@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 
 type TraceEvent = {
@@ -1032,11 +1032,46 @@ void test("checks project recursion limits without warming them with the isolate
       },
     );
     assert.equal(run.status, 0, run.error?.message ?? run.stderr);
-    assert.ok(Buffer.byteLength(run.stdout) < 1024, "checked JSON should fit on one short line");
-    assert.doesNotMatch(run.stdout, /"(?:events|omitted)":/);
-    return JSON.parse(run.stdout) as {
-      checkedLimits: { code: number; line: number; column: number; guard: string; value: number }[];
+    assert.ok(Buffer.byteLength(run.stdout) < 8192, "checked JSON should stay small");
+    assert.doesNotMatch(run.stdout, /"events":/);
+    const trace = JSON.parse(run.stdout) as {
+      checkedLimits: {
+        code: number;
+        line: number;
+        column: number;
+        guard: string;
+        value: number;
+        branches?: { file: string; line: number; column: number; source: string }[];
+        omittedBranches?: number;
+        instantiationPath?: {
+          outer: { frames: { type: string }[]; repeat: number }[];
+          inner?: { frames: { type: string }[]; repeat: number }[];
+          omitted?: number;
+          blocked: { type: string };
+        };
+      }[];
       isolatedResult?: string;
+    };
+    for (const { branches, guard, instantiationPath } of trace.checkedLimits) {
+      assert.ok((branches?.length ?? 0) <= 6);
+      if (guard === "instantiationDepth") {
+        assert.ok(instantiationPath);
+        let depth = instantiationPath.omitted ?? 0;
+        for (const group of [...instantiationPath.outer, ...(instantiationPath.inner ?? [])]) {
+          depth += group.frames.length * group.repeat;
+        }
+        assert.equal(depth, 100);
+        assert.ok(instantiationPath.blocked.type);
+      } else {
+        assert.equal(instantiationPath, undefined);
+      }
+    }
+    return {
+      ...trace,
+      branches: trace.checkedLimits[0]?.branches,
+      checkedLimits: trace.checkedLimits.map(({ code, line, column, guard, value }) => ({
+        code, line, column, guard, value,
+      })),
     };
   }
 
@@ -1098,6 +1133,9 @@ void test("checks project recursion limits without warming them with the isolate
     }
 
     if (alias === "Head" && guard) {
+      assert.ok(trace.branches?.[0]?.file.endsWith("case.ts"));
+      assert.equal(trace.branches[0].line, 1);
+      assert.equal(trace.branches[0].source, head.split(" ? ")[1].split(" : ")[0]);
       lines[3] = 'type Fine = Head<"">; ' + source;
       writeFileSync(join(dir, "case.ts"), lines.join("\n"));
       assert.deepEqual(check("case.ts", 4, 13).checkedLimits, []);
@@ -1123,8 +1161,11 @@ void test("checks project recursion limits without warming them with the isolate
       assert.equal(run.status, 0, run.stderr);
       assert.match(
         run.stdout,
-        /^TS2589 at 2:14: instantiationCount reached 5000000\nIsolated result: \(unresolved\)\n$/,
+        /case\.ts:2:14: TS2589: reached the local budget of 5000000 type instantiations\n  Active type instantiations \(outermost first\):\n/,
       );
+      assert.match(run.stdout, /Blocked: /);
+      assert.match(run.stdout, /case\.ts:1:81 {2}Split<R,/);
+      assert.match(run.stdout, /\nIsolated result: \(unresolved\)\n$/);
     }
   }
 
@@ -2026,4 +2067,68 @@ void test("expands a union result even when the checker names it after its alias
   assert.partialDeepStrictEqual(JSON.parse(checked.stdout) as object, {
     isolatedResult: '"bad" | "fallback" | "ok"',
   });
+});
+
+void test("project check distinguishes a valid HeadPart result from the same displayed type after TS2589", () => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-head-part-"));
+  try {
+    const definition = [
+      "type Part = [_?: unknown];",
+      "type HeadPart<T extends unknown[]> =",
+      "  (T extends [_?: unknown] ? T",
+      "  : T extends [...infer H, _?: unknown] ? HeadPart<H>",
+      "  : never) extends infer R extends Part ? R : never;",
+    ].join("\n");
+    for (const size of [96, 97]) {
+      const tuple = Array.from({ length: size }, (_, index) => `p${index}: number`).join(", ");
+      writeFileSync(join(dir, "example.ts"), `${definition}\ntype R = HeadPart<[${tuple}]>;\n`);
+      const args = ["--noEmit", "--strict", "--pretty", "false", "example.ts"];
+      const plain = spawnSync(stock, args, { cwd: dir, encoding: "utf8" });
+      const instrumented = spawnSync(typewake, ["tsc", ...args], { cwd: dir, encoding: "utf8" });
+      assert.equal(plain.status, size === 96 ? 0 : 1, plain.stdout);
+      assert.equal(instrumented.status, plain.status);
+      assert.equal(instrumented.stdout, plain.stdout);
+      assert.equal(instrumented.stderr, plain.stderr);
+      const run = spawnSync(typewake, ["trace", "example.ts:6:10", "--check", "--json"], {
+        cwd: dir,
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 0, run.stderr);
+      const trace = JSON.parse(run.stdout) as {
+        checkedLimits: Array<{
+          code: number;
+          guard?: string;
+          value?: number;
+          instantiationPath?: {
+            outer: {
+              frames: { type: string; file?: string; line?: number; column?: number }[];
+              repeat: number;
+            }[];
+          };
+        }>;
+        isolatedResult?: string;
+      };
+      assert.equal(trace.isolatedResult, "[p0: number]");
+      assert.deepEqual(
+        trace.checkedLimits.map(({ code, guard, value }) => ({ code, guard, value })),
+        size === 96 ? [] : [{ code: 2589, guard: "instantiationDepth", value: 100 }],
+      );
+      if (size === 97) {
+        const repeated = trace.checkedLimits[0].instantiationPath?.outer.find(
+          (group) => group.repeat === 95,
+        );
+        assert.deepEqual(
+          repeated?.frames.map(({ type, file, line, column }) => ({
+            type,
+            file: file && basename(file),
+            line,
+            column,
+          })),
+          [{ type: "conditional type", file: "example.ts", line: 3, column: 4 }],
+        );
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
