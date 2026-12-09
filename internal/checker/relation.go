@@ -296,3 +296,300 @@ func (c *Checker) typewakeRelationHit(relation *Relation, id CacheHashKey, sourc
 	}
 	capture.hits = append(capture.hits, hit)
 }
+
+type TypewakeRelationSpan struct {
+	File      string `json:"file"`
+	Line      int    `json:"line"`
+	Column    int    `json:"column"`
+	EndLine   int    `json:"endLine"`
+	EndColumn int    `json:"endColumn"`
+}
+
+type TypewakeMemberCost struct {
+	Name                string                `json:"name"`
+	Declaration         *TypewakeRelationSpan `json:"declaration,omitempty"`
+	OwnedInstantiations uint32                `json:"ownedInstantiations"`
+	ExamplePath         []string              `json:"examplePath"`
+}
+
+type TypewakeConstraintCost struct {
+	At                      TypewakeRelationSpan  `json:"at"`
+	Parameter               string                `json:"parameter"`
+	ParameterDeclaration    *TypewakeRelationSpan `json:"parameterDeclaration,omitempty"`
+	Inferred                string                `json:"inferred"`
+	Constraint              string                `json:"constraint"`
+	Outcome                 string                `json:"outcome"`
+	OwnedInstantiations     uint32                `json:"ownedInstantiations"`
+	InclusiveInstantiations uint32                `json:"inclusiveInstantiations"`
+	Members                 []TypewakeMemberCost  `json:"members,omitempty"`
+}
+
+type TypewakeCompatibilityCost struct {
+	At                      TypewakeRelationSpan `json:"at"`
+	Source                  string               `json:"source"`
+	Target                  string               `json:"target"`
+	Outcome                 string               `json:"outcome"`
+	OwnedInstantiations     uint32               `json:"ownedInstantiations"`
+	InclusiveInstantiations uint32               `json:"inclusiveInstantiations"`
+	Members                 []TypewakeMemberCost `json:"members,omitempty"`
+}
+
+type TypewakeRelationCostReport struct {
+	SchemaVersion              int                         `json:"schemaVersion"`
+	File                       string                      `json:"file"`
+	FileCheckInstantiations    uint32                      `json:"fileCheckInstantiations"`
+	ConstraintChecks           []TypewakeConstraintCost    `json:"constraintChecks"`
+	OmittedChecks              int                         `json:"omittedChecks"`
+	CompatibilityChecks        []TypewakeCompatibilityCost `json:"compatibilityChecks,omitempty"`
+	OmittedCompatibilityChecks int                         `json:"omittedCompatibilityChecks,omitempty"`
+}
+
+type typewakeCostCheck struct {
+	node             *ast.Node
+	parameter        *ast.Symbol
+	source, target   *Type
+	result           Ternary
+	owned, inclusive uint32
+	members          []typewakeMemberTally
+}
+
+type typewakeRelationCosts struct {
+	file                       *ast.SourceFile
+	active                     *typewakeCostFrame
+	constraints, compatibility typewakeRankedChecks
+}
+
+type typewakeRankedChecks struct {
+	top            [8]typewakeCostCheck
+	retained, seen int
+}
+
+type typewakeMemberKey struct {
+	name        string
+	declaration *ast.Node
+	anonymous   *ast.Symbol // Without a declaration, equal names do not identify the same member.
+}
+
+type typewakeMemberFrame struct {
+	symbol          *ast.Symbol
+	start, children uint32
+}
+
+type typewakeMemberTally struct {
+	key            typewakeMemberKey
+	owned, largest uint32
+	path           []string
+}
+
+type typewakeCostFrame struct {
+	collect  bool
+	children uint32
+	stack    []typewakeMemberFrame
+	indices  map[typewakeMemberKey]int
+	tallies  []typewakeMemberTally
+}
+
+func (f *typewakeCostFrame) enterMember(symbol *ast.Symbol, start uint32) {
+	f.stack = append(f.stack, typewakeMemberFrame{symbol: symbol, start: start})
+}
+
+func (f *typewakeCostFrame) leaveMember(c *Checker) {
+	last := len(f.stack) - 1
+	call := f.stack[last]
+	inclusive := c.TotalInstantiationCount - call.start
+	if last > 0 {
+		f.stack[last-1].children += inclusive
+	}
+	owned := inclusive - call.children
+	if owned != 0 {
+		symbol := call.symbol
+		key := typewakeMemberKey{name: symbol.Name, declaration: symbol.ValueDeclaration}
+		if key.declaration == nil && len(symbol.Declarations) > 0 {
+			key.declaration = symbol.Declarations[0]
+		}
+		if key.declaration == nil {
+			key.anonymous = symbol
+		}
+		if f.indices == nil {
+			f.indices = make(map[typewakeMemberKey]int)
+		}
+		i, seen := f.indices[key]
+		if !seen {
+			i = len(f.tallies)
+			f.indices[key] = i
+			f.tallies = append(f.tallies, typewakeMemberTally{key: key})
+		}
+		row := &f.tallies[i]
+		row.owned += owned
+		// Keep one concrete dynamic route: the visit with the most self work.
+		if owned > row.largest {
+			row.largest = owned
+			row.path = row.path[:0]
+			for j, m := range f.stack {
+				if len(f.stack) > 7 && j == 3 {
+					row.path = append(row.path, "…")
+				}
+				if len(f.stack) <= 7 || j < 3 || j >= len(f.stack)-3 {
+					row.path = append(row.path, m.symbol.Name)
+				}
+			}
+		}
+	}
+	f.stack = f.stack[:last]
+}
+
+func typewakeRankedMembers(tallies []typewakeMemberTally) []TypewakeMemberCost {
+	slices.SortStableFunc(tallies, func(a, b typewakeMemberTally) int {
+		if a.owned > b.owned {
+			return -1
+		}
+		if a.owned < b.owned {
+			return 1
+		}
+		return 0
+	})
+	var members []TypewakeMemberCost
+	for _, t := range tallies[:min(3, len(tallies))] {
+		m := TypewakeMemberCost{Name: t.key.name, OwnedInstantiations: t.owned, ExamplePath: t.path}
+		if node := t.key.declaration; node != nil && node.Pos() >= 0 {
+			if file := ast.GetSourceFileOfNode(node); file != nil {
+				span := typewakeRelationSpan(file, node)
+				m.Declaration = &span
+			}
+		}
+		members = append(members, m)
+	}
+	return members
+}
+
+func (capture *typewakeRankedChecks) remember(check typewakeCostCheck) {
+	capture.seen++
+	for i := 0; i < len(capture.top); i++ {
+		if i == capture.retained || check.owned > capture.top[i].owned {
+			copy(capture.top[i+1:], capture.top[i:])
+			capture.top[i] = check
+			capture.retained = min(capture.retained+1, len(capture.top))
+			return
+		}
+	}
+}
+
+func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parameter, source, target *Type) Ternary {
+	capture := c.typewakeRelationCosts
+	if capture == nil {
+		return n.compareTypes(source, target, false)
+	}
+	node := c.currentNode
+	parent := capture.active
+	frame := &typewakeCostFrame{collect: node != nil && ast.GetSourceFileOfNode(node) == capture.file}
+	capture.active = frame
+	start := c.TotalInstantiationCount
+	result := n.compareTypes(source, target, false)
+	inclusive := c.TotalInstantiationCount - start
+
+	// Subtract direct children before scope filtering or ranking. Their work
+	// must not be attributed to this comparison even if they are not shown.
+	owned := inclusive - frame.children
+	capture.active = parent
+	if parent != nil {
+		parent.children += inclusive
+		// A nested constraint is outside its enclosing member's self cost,
+		// even if the nested constraint is from another source file.
+		if n := len(parent.stack); n != 0 {
+			parent.stack[n-1].children += inclusive
+		}
+	}
+	if owned != 0 && frame.collect {
+		capture.constraints.remember(typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies})
+	}
+	return result
+}
+
+func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Relation, anchor *ast.Node) bool {
+	capture := c.typewakeRelationCosts
+	// Nested work stays inside the active comparison. Only the explicit
+	// check's first attempt is timed; error elaboration is a separate step.
+	if capture == nil || capture.active != nil || relation != c.assignableRelation ||
+		anchor == nil || ast.GetSourceFileOfNode(anchor) != capture.file {
+		return c.isTypeRelatedTo(source, target, relation)
+	}
+	frame := &typewakeCostFrame{collect: true}
+	capture.active = frame
+	start := c.TotalInstantiationCount
+	ok := c.isTypeRelatedTo(source, target, relation)
+	capture.active = nil
+	inclusive := c.TotalInstantiationCount - start
+	if owned := inclusive - frame.children; owned != 0 {
+		result := TernaryFalse
+		if ok {
+			result = TernaryTrue
+		}
+		capture.compatibility.remember(typewakeCostCheck{anchor, nil, source, target, result, owned, inclusive, frame.tallies})
+	}
+	return ok
+}
+
+func typewakeRelationSpan(file *ast.SourceFile, node *ast.Node) TypewakeRelationSpan {
+	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
+	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, node.End())
+	return TypewakeRelationSpan{file.FileName(), line + 1, int(column) + 1, endLine + 1, int(endColumn) + 1}
+}
+
+func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFile) TypewakeRelationCostReport {
+	capture := &typewakeRelationCosts{file: file}
+	start := c.TotalInstantiationCount
+	func() {
+		c.typewakeRelationCosts = capture
+		defer func() { c.typewakeRelationCosts = nil }()
+		c.GetDiagnostics(ctx, file)
+	}()
+	out := TypewakeRelationCostReport{
+		SchemaVersion:              1,
+		File:                       file.FileName(),
+		FileCheckInstantiations:    c.TotalInstantiationCount - start,
+		ConstraintChecks:           make([]TypewakeConstraintCost, 0, capture.constraints.retained),
+		OmittedChecks:              capture.constraints.seen - capture.constraints.retained,
+		OmittedCompatibilityChecks: capture.compatibility.seen - capture.compatibility.retained,
+	}
+
+	// Rendering can run checker queries. Capture and the counter snapshot have
+	// already finished, and formatting is limited to the retained comparisons.
+	format := func(t *Type) string {
+		return c.TypeToStringEx(t, nil, TypeFormatFlagsAllowUniqueESSymbolType|TypeFormatFlagsUseAliasDefinedOutsideCurrentScope, &VerbosityContext{MaxTruncationLength: 120})
+	}
+	for _, check := range capture.constraints.top[:capture.constraints.retained] {
+		item := TypewakeConstraintCost{
+			Members:                 typewakeRankedMembers(check.members),
+			At:                      typewakeRelationSpan(file, check.node),
+			Parameter:               "<anonymous>",
+			Inferred:                format(check.source),
+			Constraint:              format(check.target),
+			Outcome:                 typewakeOutcome(check.result),
+			OwnedInstantiations:     check.owned,
+			InclusiveInstantiations: check.inclusive,
+		}
+		if check.parameter != nil {
+			item.Parameter = check.parameter.Name
+			if len(check.parameter.Declarations) != 0 {
+				node := check.parameter.Declarations[0]
+				if declarationFile := ast.GetSourceFileOfNode(node); declarationFile != nil && node.Pos() >= 0 {
+					span := typewakeRelationSpan(declarationFile, node)
+					item.ParameterDeclaration = &span
+				}
+			}
+		}
+		out.ConstraintChecks = append(out.ConstraintChecks, item)
+	}
+	for _, check := range capture.compatibility.top[:capture.compatibility.retained] {
+		out.CompatibilityChecks = append(out.CompatibilityChecks, TypewakeCompatibilityCost{
+			At:                      typewakeRelationSpan(file, check.node),
+			Source:                  format(check.source),
+			Target:                  format(check.target),
+			Outcome:                 typewakeOutcome(check.result),
+			OwnedInstantiations:     check.owned,
+			InclusiveInstantiations: check.inclusive,
+			Members:                 typewakeRankedMembers(check.members),
+		})
+	}
+	return out
+}

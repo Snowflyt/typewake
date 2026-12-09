@@ -58,6 +58,10 @@ Inspect assignability to unions and reused comparisons on the line. For a union,
 
 Only reuse between distinct type pairs is shown. An empty list means no such reuse was recorded on the selected line, within the single-file capture; it is not an independent assignability check. JSON uses schema version 1.
 
+When a file checks slowly even without a diagnostic, use `./typewake relation src/api.ts --cost` to find type comparisons that instantiated the most types. It reports compatibility checks for assignments, arguments, and returns, and checks of inferred type arguments against their constraints. Each group shows up to eight checks with their source location and the pair of types compared. No line number is required. This counts instantiations inside comparisons, not time or the work of building either input before comparing them. Checks that instantiated no types are not shown.
+
+`--json` reports the rows in `compatibilityChecks` and `constraintChecks`. A row's `ownedInstantiations` excludes work recorded in nested constraint comparisons. `inclusiveInstantiations` includes that work, so do not add inclusive counts across rows. Each check also lists up to three target members ranked by instantiations directly inside their property comparisons. Nested member and constraint work is subtracted before aggregating visits to the same declaration. The example path is one observed chain of member comparisons, not a source-level call stack. Cached comparisons can do little or no new work; changing one declaration can affect costs charged elsewhere. All locations are 1-based, with UTF-16 columns and exclusive ends.
+
 ## Control-flow narrowing
 
 ```sh

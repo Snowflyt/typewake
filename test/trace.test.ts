@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
@@ -794,6 +794,88 @@ void test("relation records reused failure during overload selection", () => {
     ),
   );
   assert.deepEqual(relation("relation-order-isolated.ts", 10), []);
+});
+
+void test("relation --cost finds expensive constraints without a diagnostic location", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-constraint-cost-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "constraints.ts");
+  const calls = '/* 🐱 */ count({ a: 1, b: 2 }); label({ a: "one", b: "two" });';
+  writeFileSync(
+    input,
+    [
+      "type Counts<T> = { [K in keyof T]: T[K] extends number ? number : never };",
+      "type Labels<T> = { [K in keyof T]: T[K] extends string ? string : never };",
+      "declare function count<T extends Counts<T>>(value: T): T;",
+      "declare function label<T extends Labels<T>>(value: T): T;",
+      calls,
+      "",
+    ].join("\n"),
+  );
+  const plain = spawnSync(typewake, ["relation", input + ":5", "--json"], { encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.deepEqual(JSON.parse(plain.stdout), {
+    schemaVersion: 1,
+    file: input.replaceAll("\\", "/"),
+    line: 5,
+    hits: [],
+    omitted: 0,
+  });
+
+  const data = spawnSync(typewake, ["relation", input, "--cost", "--json"], { encoding: "utf8" });
+  assert.equal(data.status, 0, data.stderr);
+  const result = JSON.parse(data.stdout) as {
+    schemaVersion: number;
+    fileCheckInstantiations: number;
+    constraintChecks: {
+      parameter: string;
+      parameterDeclaration?: { line: number };
+      at: { line: number; column: number; endLine: number; endColumn: number };
+      inferred: string;
+      constraint: string;
+      ownedInstantiations: number;
+      inclusiveInstantiations: number;
+    }[];
+  };
+  assert.equal(result.schemaVersion, 1);
+  const { constraintChecks } = result;
+  assert.ok(constraintChecks.length > 0 && constraintChecks.length <= 8);
+  let previous = result.fileCheckInstantiations;
+  for (const check of constraintChecks) {
+    assert.ok(check.ownedInstantiations > 0);
+    assert.ok(check.ownedInstantiations <= check.inclusiveInstantiations);
+    assert.ok(check.ownedInstantiations <= previous);
+    previous = check.ownedInstantiations;
+  }
+  assert.ok(
+    constraintChecks.reduce((sum, check) => sum + check.ownedInstantiations, 0) <=
+      result.fileCheckInstantiations,
+  );
+
+  for (const [name, declarationLine] of [
+    ["count", 3],
+    ["label", 4],
+  ] as const) {
+    const check = constraintChecks.find(
+      (item) => item.parameter === "T" && item.parameterDeclaration?.line === declarationLine,
+    );
+    assert.ok(check, name);
+    assert.equal(check.at.line, 5);
+    assert.equal(check.at.endLine, 5);
+    assert.equal(check.at.column, calls.indexOf(name) + 1);
+    assert.ok(check.at.endColumn > check.at.column);
+    assert.ok(check.inferred.length > 0 && check.constraint.length > 0);
+  }
+
+  const stockResult = compile(stock, ["--noEmit", input]);
+  const patchedResult = compile(typewake, ["--noEmit", input]);
+  assert.deepEqual(
+    [patchedResult.status, patchedResult.stdout, patchedResult.stderr],
+    [stockResult.status, stockResult.stdout, stockResult.stderr],
+  );
+  assert.equal(patchedResult.status, 0, patchedResult.stdout);
 });
 
 function relation(name: string, line: number) {
@@ -2204,4 +2286,136 @@ void test("project check distinguishes a valid HeadPart result from the same dis
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+void test("relation --cost attributes nested members to their target declarations", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-member-cost-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const declarations = join(dir, "types.ts");
+  const input = join(dir, "main.ts");
+  writeFileSync(
+    declarations,
+    ["Source", "Target", "Duplicate"]
+      .map((name) =>
+        [
+          `export interface ${name}<T> {`,
+          "  service: { execute<U extends T>(data: U): [U, T]; };",
+          "}",
+        ].join("\n"),
+      )
+      .join("\n"),
+  );
+  writeFileSync(
+    input,
+    [
+      'import type { Source, Target, Duplicate } from "./types";',
+      "declare const s: Source<string>;",
+      "declare function accept<P extends Target<string>>(node: P): P;",
+      "declare function another<P extends Duplicate<string>>(node: P): P;",
+      "accept(s); another(s);",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true },
+      files: ["main.ts"],
+    }),
+  );
+
+  const run = spawnSync(typewake, ["relation", "main.ts", "--cost", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const { constraintChecks } = JSON.parse(run.stdout) as {
+    constraintChecks: {
+      constraint: string;
+      ownedInstantiations: number;
+      inclusiveInstantiations: number;
+      members?: {
+        name: string;
+        ownedInstantiations: number;
+        declaration?: { file: string; line: number };
+        examplePath: string[];
+      }[];
+    }[];
+  };
+  for (const [target, line] of [
+    ["Target<string>", 5],
+    ["Duplicate<string>", 8],
+  ] as const) {
+    const check = constraintChecks.find((row) => row.constraint === target);
+    assert.ok(check?.members, target);
+    const [method, owner] = check.members;
+    assert.deepEqual([method.name, owner.name], ["execute", "service"]);
+    assert.deepEqual(method.examplePath, ["service", "execute"]);
+    assert.deepEqual(owner.examplePath, ["service"]);
+    assert.ok(method.declaration);
+    assert.equal(realpathSync(method.declaration.file), realpathSync(declarations));
+    assert.equal(method.declaration.line, line);
+    // The enclosing property did not also own its child's work. One extra
+    // constraint on execute's type parameter U belongs to neither member.
+    assert.ok(owner.ownedInstantiations > 0);
+    assert.ok(method.ownedInstantiations > owner.ownedInstantiations);
+    assert.equal(method.ownedInstantiations + owner.ownedInstantiations, check.ownedInstantiations);
+    assert.ok(check.inclusiveInstantiations > check.ownedInstantiations);
+  }
+});
+
+void test("relation --cost attributes ordinary assignment checks to compared members", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-compatibility-cost-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "assignment.ts");
+  const lines = [
+    "interface Source<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+    "interface Target<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+    "declare const s: Source<string>;",
+    "export const same: Source<string> = s;",
+    "export const out: Target<string> = s;",
+  ];
+  writeFileSync(input, lines.join("\n"));
+
+  const run = spawnSync(typewake, ["relation", input, "--cost", "--json"], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const report = JSON.parse(run.stdout) as {
+    fileCheckInstantiations: number;
+    compatibilityChecks: {
+      at: { line: number; column: number };
+      source: string;
+      target: string;
+      outcome: string;
+      ownedInstantiations: number;
+      members?: {
+        name: string;
+        declaration?: { line: number };
+        examplePath: string[];
+      }[];
+    }[];
+  };
+  const check = report.compatibilityChecks.find((entry) => entry.at.line === 5);
+  assert.ok(check);
+  assert.equal(check.at.column, lines[4].lastIndexOf("s;") + 1);
+  assert.equal(check.source, "Source<string>");
+  assert.equal(check.target, "Target<string>");
+  assert.equal(check.outcome, "accepted");
+  assert.ok(check.ownedInstantiations > 0);
+  assert.ok(check.ownedInstantiations <= report.fileCheckInstantiations);
+  const member = check.members?.find((entry) => entry.name === "execute");
+  assert.ok(member);
+  assert.equal(member.declaration?.line, 2);
+  assert.deepEqual(member.examplePath, ["service", "execute"]);
+  assert.ok(!report.compatibilityChecks.some((entry) => entry.at.line === 4));
+
+  const before = compile(stock, ["--noEmit", "--extendedDiagnostics", input]);
+  const after = compile(typewake, ["--noEmit", "--extendedDiagnostics", input]);
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(after.status, 0, after.stderr);
+  const count = /^Instantiations:\s+(\d+)$/m.exec(before.stdout)?.[1];
+  assert.ok(count);
+  assert.equal(/^Instantiations:\s+(\d+)$/m.exec(after.stdout)?.[1], count);
 });
