@@ -26,6 +26,15 @@ Point at a type reference or one of its arguments. typewake selects the innermos
 
 Use `typewake trace FILE:LINE:COLUMN --why STEP` with a printed step number (or `why` at the prompt). It shows the compiler diagnostic for a failed `extends` comparison and any recorded candidates from function signature positions. Add `--json` for the same evidence as structured data.
 
+To try a type that isn't written in the project, give the line before which to evaluate it:
+
+```sh
+./typewake trace examples/parse.ts:3 --probe 'ParseInt<"bad">'
+./typewake trace examples/parse.ts:3 --probe 'ParseInt<"bad">' --why 2
+```
+
+Use the step number from the first command. The same probe runs in the lexical scope at that line, using an in-memory copy of the file. A line starting a statement or closing a block works; the middle of an expression does not. Original declarations keep their source lines. `<probe>:1` means the first line of the type you supplied.
+
 ## Call-site inference
 
 ```sh

@@ -240,6 +240,246 @@ void test("rejects a position that is not a type reference", () => {
   assert.match(stderr, /no type reference at that position/);
 });
 
+function inProbeProject(
+  source: string,
+  run: (
+    probe: (line: number, type: string, ...options: string[]) => ReturnType<typeof compile>,
+  ) => void,
+) {
+  const cwd = mkdtempSync(join(tmpdir(), "typewake-probe-"));
+  const file = join(cwd, "index.ts");
+  try {
+    writeFileSync(file, source);
+    writeFileSync(
+      join(cwd, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { strict: true, noUnusedLocals: true, noEmit: true },
+        files: ["index.ts"],
+      }),
+    );
+    run((line, type, ...options) =>
+      spawnSync(
+        typewake,
+        [
+          "trace",
+          `index.ts:${String(line)}`,
+          "--probe",
+          type,
+          ...(options.length ? options : ["--json"]),
+        ],
+        {
+          cwd,
+          encoding: "utf8",
+        },
+      ),
+    );
+    assert.equal(readFileSync(file, "utf8"), source);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+void test("keeps Windows drive letters separate from probe line numbers", () => {
+  const file = "C:/typewake-probe-fixture/absent.ts";
+  const run = (location: string) =>
+    spawnSync(typewake, ["trace", location, "--probe", "number", "--project", fixtures], {
+      encoding: "utf8",
+    });
+
+  const line = run(file + ":6");
+  assert.equal(line.status, 2);
+  assert.ok(
+    line.stderr.includes("file is not part of the TypeScript project: " + file),
+    line.stderr,
+  );
+
+  const column = run(file + ":6:1");
+  assert.equal(column.status, 2);
+  assert.match(column.stderr, /--probe takes FILE:LINE without a column/);
+});
+
+void test("probes lexical bindings and narrowed types without writing to the project", () => {
+  const lines = [
+    "#!/usr/bin/env node",
+    'export type __typewake_probe__1 = "ambient collision";',
+    "export function f(value: string | number) {",
+    '  type \\u005f_typewake_probe__2 = "local collision";',
+    "  if (typeof value === 'string') {",
+    "    return value;",
+    "  }",
+    "  return value;",
+    "}",
+  ];
+  inProbeProject(lines.join("\r\n"), (probe) => {
+    for (const [line, type, want] of [
+      [5, "typeof value", "string | number"],
+      [6, "typeof value", "string"],
+      [7, "typeof value", "string | number"],
+      [8, "typeof value", "number"],
+      [8, "__typewake_probe__1 | __typewake_probe__2", '"ambient collision" | "local collision"'],
+    ] as const) {
+      const { status, stderr, stdout } = probe(line, type);
+      assert.equal(status, 0, stderr);
+      const trace = JSON.parse(stdout) as {
+        mode: string;
+        line: number;
+        column: number;
+        result: string;
+      };
+      assert.equal(trace.mode, "probe");
+      assert.equal(trace.line, line);
+      assert.equal(trace.column, 1);
+      assert.equal(trace.result, want, `probe ${type} at line ${String(line)}`);
+    }
+  });
+});
+
+void test("reports diagnostics in the probe, but not unrelated project errors", () => {
+  inProbeProject('const wrong: number = "bad";\nexport const ok = 1;\n', (probe) => {
+    const good = probe(2, '"é猫🐈"');
+    assert.equal(good.status, 0, good.stderr);
+    assert.doesNotMatch(good.stdout, /TS2322|TS6196/);
+    const bad = probe(2, "{ a: string;\n  b: MissingType }");
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /probe:2:6: TS2304.*MissingType/);
+    assert.doesNotMatch(bad.stderr, /TS2322|TS6196/);
+    const forbidden = probe(2, "string); type Injected = (number");
+    assert.equal(forbidden.status, 2);
+    assert.match(forbidden.stderr, /exactly one type/);
+    assert.equal(probe(2, "{ // @ts-ignore\nx: MissingType }").status, 2);
+  });
+});
+
+void test("rejects probe insertion inside an unbraced body, source token, or prologue", () => {
+  inProbeProject(
+    [
+      "#!/usr/bin/env node",
+      "'use strict';",
+      "export function f(value: string | number) {",
+      '  if (typeof value === "string")',
+      "    return value;",
+      "  const multiline = `first",
+      "  middle",
+      "  last`;",
+      "  return multiline;",
+      "}",
+      "",
+    ].join("\n"),
+    (probe) => {
+      for (const line of [1, 2, 5, 7]) {
+        const { status, stderr } = probe(line, "typeof value");
+        assert.equal(status, 2, stderr);
+        assert.doesNotMatch(stderr, /TS2304/);
+      }
+    },
+  );
+});
+
+void test("keeps comment directives and JSDoc attached to the original statement", () => {
+  inProbeProject(
+    [
+      "export {};",
+      "// @ts-expect-error",
+      "const suppressed: number = 'bad';",
+      "/** Documentation for fn. */",
+      "function fn() {}",
+      "",
+    ].join("\n"),
+    (probe) => {
+      assert.equal(probe(2, "boolean").status, 0);
+      assert.match(probe(3, "boolean").stderr, /before the comment directive/);
+      assert.equal(probe(4, "boolean").status, 0);
+      assert.match(probe(5, "boolean").stderr, /before the documentation comment/);
+    },
+  );
+});
+
+void test("distinguishes probe offsets from real trace event locations", () => {
+  inProbeProject(
+    [
+      "export {};",
+      "const start = 0;",
+      "type Outer<T> = T extends string ? T : never;",
+      "type Inner<T> = T extends number ? true : false;",
+      "",
+    ].join("\n"),
+    (probe) => {
+      const { status, stderr, stdout } = probe(
+        2,
+        '"ok" extends Outer<"ok">\n  ? Inner<1>\n  : never',
+      );
+      assert.equal(status, 0, stderr);
+      const trace = JSON.parse(stdout) as {
+        line: number;
+        result: string;
+        events: { alias?: string; file?: string; line?: number }[];
+      };
+      assert.equal(trace.line, 2);
+      assert.equal(trace.result, "true");
+      assert.ok(trace.events.some((event) => event.file === "<probe>" && event.line === 1));
+      assert.ok(trace.events.some((event) => event.alias === "Outer" && event.line === 3));
+      assert.ok(trace.events.some((event) => event.alias === "Inner" && event.line === 4));
+      assert.doesNotMatch(stdout, /__typewake_probe__/);
+    },
+  );
+});
+
+void test("explains the failed step from the same probe at the original source line", () => {
+  inProbeProject(
+    [
+      "export {};",
+      "const start = 0;",
+      "type Fits<T> = T extends { port: number } ? true : false;",
+      "",
+    ].join("\r\n"),
+    (probe) => {
+      const type = 'Fits<{\n  port: "443"\n}>';
+      const trace = probe(2, type);
+      assert.equal(trace.status, 0, trace.stderr);
+      const { events } = JSON.parse(trace.stdout) as {
+        events: { step: number; kind: string; alias?: string; line?: number }[];
+      };
+      const failed = events.find((e) => e.alias === "Fits" && e.kind === "false");
+      assert.ok(failed);
+      assert.equal(failed.line, 3);
+
+      const why = ["--why", String(failed.step)];
+      const explained = probe(2, type, ...why, "--json");
+      assert.equal(explained.status, 0, explained.stderr);
+      const answer = JSON.parse(explained.stdout) as {
+        step: number;
+        branch: string;
+        diagnostics: { file: string; line: number; column: number }[];
+      };
+      assert.equal(answer.step, failed.step);
+      assert.equal(answer.branch, "false");
+      const [diagnostic] = answer.diagnostics;
+      assert.match(diagnostic.file, /index\.ts$/);
+      assert.equal(diagnostic.line, 3);
+      assert.ok(diagnostic.column > 0);
+      assert.match(explained.stdout, /port/);
+      const text = probe(2, type, ...why);
+      assert.equal(text.status, 0, text.stderr);
+      assert.match(text.stdout, new RegExp(`#${String(failed.step)} Fits`));
+      assert.match(text.stdout, /index\.ts:3:/);
+      assert.equal(probe(2, type, "--why", "99999").status, 2);
+
+      const inline = '"x" extends\n number ? 0 : 1';
+      const choice = JSON.parse(probe(2, inline).stdout) as {
+        events: { step: number; kind: string }[];
+      };
+      const step = choice.events.find((event) => event.kind === "false");
+      assert.ok(step);
+      const { diagnostics } = JSON.parse(
+        probe(2, inline, "--why", String(step.step), "--json").stdout,
+      ) as { diagnostics: { file: string; line: number; column: number }[] };
+      assert.equal(diagnostics[0].file, "<probe>");
+      assert.equal(diagnostics[0].line, 2);
+      assert.equal(diagnostics[0].column, 2);
+    },
+  );
+});
+
 void test("links nested decisions to the evaluation that requested them", () => {
   const { status, stderr, stdout } = traceAt('Outer<"a">', "--json");
   assert.equal(status, 0, stderr);
