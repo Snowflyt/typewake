@@ -20,9 +20,11 @@ import (
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/execute/tsc"
 	"github.com/microsoft/typescript-go/internal/locale"
+	"github.com/microsoft/typescript-go/internal/parser"
 	"github.com/microsoft/typescript-go/internal/scanner"
 	"github.com/microsoft/typescript-go/internal/tsoptions"
 	"github.com/microsoft/typescript-go/internal/tspath"
+	"github.com/microsoft/typescript-go/internal/vfs/wrapvfs"
 )
 
 var typewakeVersion = "dev"
@@ -37,6 +39,7 @@ Usage:
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake relation FILE --cost      Which type comparisons instantiated the most types?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
+  typewake trace FILE:LINE --probe TYPE   Try a type in scope without editing the project
   typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type
   typewake tsc [options]              Run the bundled TypeScript compiler
   typewake --version
@@ -47,7 +50,7 @@ Add --json for structured output. Run a command with --help for details.
 }
 
 func runTypewakeTrace(args []string, command string) int {
-	var project, aliases, find string
+	var project, aliases, find, probe string
 	var whyID uint64
 	var outputJSON, interactive, check, relationCost bool
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -57,7 +60,11 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 	flags.Usage = func() {
 		out := flags.Output()
-		fmt.Fprintf(out, "Usage: typewake %s %s [options]\n\n", command, locationSpec)
+		fmt.Fprintf(out, "Usage: typewake %s %s [options]\n", command, locationSpec)
+		if command == "trace" {
+			fmt.Fprintln(out, "       typewake trace FILE:LINE --probe TYPE [options]")
+		}
+		fmt.Fprintln(out)
 		switch command {
 		case "flow":
 			fmt.Fprintln(out, "Point at the variable being read. In value.name select value; in value = value select the right side.")
@@ -86,6 +93,8 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "  --cost          Use FILE instead of FILE:LINE. Rank compatibility and inferred type argument checks by instantiations.")
 		}
 		if command == "trace" {
+			fmt.Fprintln(out, "  --probe TYPE    Evaluate one type before a statement or closing brace on FILE:LINE, without editing the project.")
+			fmt.Fprintln(out, "                  To explain a step, repeat the same probe with --why STEP.")
 			fmt.Fprintln(out, "  --check         Show project diagnostics beside the isolated type result.")
 			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
 			fmt.Fprintln(out, "  --find TYPE     Show steps that display this exact type.")
@@ -99,6 +108,13 @@ func runTypewakeTrace(args []string, command string) int {
 		flags.BoolVar(&relationCost, "cost", false, "rank compatibility and inferred type argument checks by instantiations")
 	}
 	if command == "trace" {
+		flags.Func("probe", "try one type in scope before FILE:LINE without editing the project", func(value string) error {
+			probe = strings.TrimSpace(value)
+			if probe == "" {
+				return fmt.Errorf("expected a TypeScript type")
+			}
+			return nil
+		})
 		flags.BoolVar(&check, "check", false, "show project diagnostics beside the isolated type result")
 		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
 		flags.StringVar(&find, "find", "", "show checks with this exact displayed type")
@@ -143,6 +159,10 @@ func runTypewakeTrace(args []string, command string) int {
 		return typewakeUsageError("--check takes only --project and --json")
 	}
 
+	if probe != "" && (check || interactive) {
+		return typewakeUsageError("--probe cannot be combined with --check or --interactive")
+	}
+
 	fileName := flags.Arg(0)
 	var line, col uint64
 	if !relationCost {
@@ -152,7 +172,12 @@ func runTypewakeTrace(args []string, command string) int {
 		fileName = location
 		beforeColumn, middle, found := strings.CutLast(location, ":")
 		_, middleErr := strconv.ParseUint(middle, 10, 31)
-		if command != "relation" || found && middleErr == nil {
+		if probe != "" {
+			locationSpec = "FILE:LINE"
+			if found && middleErr == nil {
+				return typewakeUsageError("--probe takes FILE:LINE without a column")
+			}
+		} else if command != "relation" || found && middleErr == nil {
 			fileName, lineText, colText = beforeColumn, middle, last
 			ok = ok && found
 		}
@@ -193,6 +218,14 @@ func runTypewakeTrace(args []string, command string) int {
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
 		return printTypewakeRelations(c, file, l, outputJSON)
+	}
+	var overlay *typewakeProbe
+	if probe != "" {
+		overlay, err = prepareTypewakeProbe(sys, program, config, cache, file, l, probe)
+		if err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		program, file = overlay.program, overlay.file
 	}
 	position := scanner.ComputePositionOfLineAndUTF16Character(file.ECMALineMap(), l, core.UTF16Offset(col-1), file.Text(), true)
 	actualLine, actualColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, position)
@@ -270,36 +303,65 @@ func runTypewakeTrace(args []string, command string) int {
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
 		return printTypewakeCheckedTrace(file.FileName(), line+1, int(col)+1, report, result, enclosing, outputJSON)
 	}
-	if ref == nil {
+	if overlay != nil {
+		node = overlay.node
+	} else if ref == nil {
 		return typewakeUsageError("no type reference at that position")
+	} else {
+		node = ref
 	}
-	node = ref
 
 	c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 	defer release()
 	t, events, omitted, why := c.TypewakeTraceAtLocation(node, interactive || whyID != 0, whyID)
+	if overlay != nil {
+		if err := overlay.diagnostics(c.GetDiagnostics(context.Background(), file)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		overlay.originalLocations(events)
+	}
 	if t == nil {
 		fmt.Fprintln(os.Stderr, "typewake: checker could not resolve the selected type reference")
 		return 1
 	}
 	// Printing can resolve lazy members. Do it only after trace capture has ended.
-	result := c.TypeToString(t)
+	var result string
+	aliasSymbol := t.Alias().Symbol()
+	syntheticAlias := overlay != nil && aliasSymbol != nil && aliasSymbol.Name == overlay.name
+	const typeFormat = checker.TypeFormatFlagsAllowUniqueESSymbolType | checker.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope
+	if syntheticAlias {
+		result = c.TypeToStringEx(t, nil, typeFormat|checker.TypeFormatFlagsInTypeAlias, nil)
+	} else {
+		result = c.TypeToString(t)
+	}
 	if whyID != 0 {
 		for _, event := range events {
 			if event.Step == whyID && (event.Kind == "true" || event.Kind == "false" || event.Kind == "deferred" || event.Kind == "intersection-never") {
-				return printTypewakeWhy(event, why, outputJSON)
+				if overlay != nil && !outputJSON {
+					event.Check = c.TypewakeDisplayCheck(event)
+					printTypewakeStep(event, checker.TypewakeEvent{}, "", true)
+				}
+				return printTypewakeWhy(event, why, overlay, outputJSON)
 			}
 		}
 		return typewakeUsageError("no recorded decision at step " + strconv.FormatUint(whyID, 10))
 	}
 	source := scanner.GetTextOfNode(node)
+	if overlay != nil {
+		source = probe
+	}
 	expandedUnion := typewakeUnionMembers(c, t, result)
 	if outputJSON {
 		startLine, startCol := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
+		mode := ""
+		if overlay != nil {
+			mode, startLine, startCol = "probe", l, 0
+		}
 		out := struct {
 			SchemaVersion     int                     `json:"schemaVersion"`
 			TypewakeVersion   string                  `json:"typewakeVersion"`
 			TypeScriptVersion string                  `json:"typescriptVersion"`
+			Mode              string                  `json:"mode,omitempty"`
 			File              string                  `json:"file"`
 			Line              int                     `json:"line"`
 			Column            int                     `json:"column"`
@@ -311,7 +373,7 @@ func runTypewakeTrace(args []string, command string) int {
 			Omitted           int                     `json:"omitted"`
 		}{
 			SchemaVersion: 1, TypewakeVersion: typewakeVersion, TypeScriptVersion: typewakeCompilerVersion,
-			File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
+			Mode: mode, File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
 			Source: source, Result: result, ExpandedResult: expandedUnion, Events: events, Omitted: omitted,
 		}
 		if t.Flags()&checker.TypeFlagsObject != 0 {
@@ -323,9 +385,8 @@ func runTypewakeTrace(args []string, command string) int {
 			default:
 				out.ResultShape = "object"
 			}
-			if t.Alias() != nil {
-				flags := checker.TypeFormatFlagsAllowUniqueESSymbolType | checker.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope
-				expanded := c.TypeToStringEx(t, nil, flags, &checker.VerbosityContext{Level: 1, MaxTruncationLength: 160})
+			if t.Alias() != nil && !syntheticAlias {
+				expanded := c.TypeToStringEx(t, nil, typeFormat, &checker.VerbosityContext{Level: 1, MaxTruncationLength: 160})
 				if expanded != result {
 					out.ExpandedResult = expanded
 				}
@@ -338,15 +399,222 @@ func runTypewakeTrace(args []string, command string) int {
 		return 0
 	}
 
+	if overlay != nil {
+		fmt.Printf("Probe before %s:%d: ", inputFileName, line)
+	}
 	fmt.Printf("%s → %s\n", source, result)
 	if expandedUnion != "" {
 		fmt.Printf("  %s\n", expandedUnion)
+	}
+	if overlay != nil && len(events) == 0 {
+		fmt.Println("  No conditional evaluation recorded for this probe.")
+		return 0
 	}
 	if interactive {
 		return replayTypewakeTrace(events, omitted, why)
 	}
 	printTypewakeEvents(c, events, aliases, find, omitted)
 	return 0
+}
+
+type typewakeProbe struct {
+	program    *compiler.Program
+	file       *ast.SourceFile
+	node       *ast.Node
+	name       string
+	firstLine  int
+	linesAdded int
+	start, end int
+}
+
+func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsoptions.ParsedCommandLine, cache *tsc.ExtendedConfigCache, file *ast.SourceFile, line int, expression string) (*typewakeProbe, error) {
+	if file.ScriptKind != core.ScriptKindTS && file.ScriptKind != core.ScriptKindTSX {
+		return nil, fmt.Errorf("--probe needs a TypeScript file")
+	}
+	at := int(file.ECMALineMap()[line])
+	container, index, err := typewakeProbeGap(file, at)
+	if err != nil {
+		return nil, err
+	}
+
+	// Parse the input separately before it can become more than a type in the copy.
+	const baseName = "__typewake_probe__"
+	prefix := "type " + baseName + " = (\n"
+	const suffix = "\n);\n"
+	snippet := parser.ParseSourceFile(file.ParseOptions(), prefix+expression+suffix, file.ScriptKind)
+	if diagnostics := snippet.Diagnostics(); len(diagnostics) != 0 {
+		return nil, fmt.Errorf("probe: TS%d: %s", diagnostics[0].Code(), diagnostics[0].Localize(locale.Default))
+	}
+	stmts := snippet.Statements.Nodes
+	if len(stmts) != 1 || !ast.IsTypeAliasDeclaration(stmts[0]) || stmts[0].Type() == nil ||
+		stmts[0].Type().Kind != ast.KindParenthesizedType || stmts[0].End() != len(snippet.Text())-1 ||
+		len(snippet.CommentDirectives) != 0 {
+		return nil, fmt.Errorf("--probe expects exactly one type without compiler directives")
+	}
+	// Choose a name absent from both the input and the program, including ambient declarations.
+	operand := stmts[0].Type().AsParenthesizedTypeNode().Type
+	hasName := func(name string) bool {
+		if _, exists := snippet.Identifiers[name]; exists {
+			return true
+		}
+		for _, source := range original.SourceFiles() {
+			if _, exists := source.Identifiers[name]; exists {
+				return true
+			}
+		}
+		return false
+	}
+	// The first candidate must differ from the name used to parse the operand in isolation.
+	name := baseName + "1"
+	for n := 2; hasName(name); n++ {
+		name = baseName + strconv.Itoa(n)
+	}
+	prefix = "type " + name + " = (\n"
+	inserted := prefix + expression + suffix
+	contents := file.Text()[:at] + inserted + file.Text()[at:]
+	fs := sys.FS()
+	sensitive := fs.UseCaseSensitiveFileNames()
+	path := tspath.GetCanonicalFileName(file.FileName(), sensitive)
+	wrapped := wrapvfs.Wrap(fs, wrapvfs.Replacements{ReadFile: func(fileName string) (string, bool) {
+		if tspath.GetCanonicalFileName(fileName, sensitive) == path {
+			return contents, true
+		}
+		return fs.ReadFile(fileName)
+	}})
+	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), wrapped, sys.DefaultLibraryPath(), cache, nil)
+	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+	copy := program.GetSourceFile(file.FileName())
+	if copy == nil || copy.Text() != contents {
+		return nil, fmt.Errorf("could not load the in-memory source")
+	}
+	probe := &typewakeProbe{
+		program: program, file: copy, name: name, firstLine: line + 1,
+		linesAdded: scanner.GetECMALineOfPosition(copy, at+len(inserted)) - line,
+		start:      at + len(prefix), end: at + len(prefix) + len(expression),
+	}
+	if err := probe.diagnostics(program.GetSyntacticDiagnostics(context.Background(), copy)); err != nil {
+		return nil, err
+	}
+	alias := ast.FindAncestorKind(astnav.GetTouchingToken(copy, at+len("type ")), ast.KindTypeAliasDeclaration)
+	if alias == nil || alias.Parent == nil || alias.Parent.Kind != container.Kind ||
+		scanner.GetTokenPosOfNode(alias, copy, false) != at || alias.End() != at+len(inserted)-1 ||
+		alias.Name().Text() != name || alias.Type() == nil || alias.Type().Kind != ast.KindParenthesizedType {
+		return nil, fmt.Errorf("could not insert the probe without changing the surrounding syntax")
+	}
+
+	// Confirm the same statements still surround the added alias. A successful
+	// parse alone is not enough: e.g. an unbraced if could absorb it as its body.
+	before, after := container.Statements(), alias.Parent.Statements()
+	if len(after) != len(before)+1 || after[index] != alias {
+		return nil, fmt.Errorf("the probe changed the surrounding statement list")
+	}
+	for i, stmt := range before {
+		j, offset := i, 0
+		if i >= index {
+			j, offset = i+1, len(inserted)
+		}
+		if after[j].Kind != stmt.Kind || after[j].End() != stmt.End()+offset ||
+			scanner.GetTokenPosOfNode(after[j], copy, false) != scanner.GetTokenPosOfNode(stmt, file, false)+offset {
+			return nil, fmt.Errorf("the probe changed the surrounding statement list")
+		}
+	}
+	probe.node = alias.Type().AsParenthesizedTypeNode().Type
+	if probe.node == nil || probe.node.Kind != operand.Kind {
+		return nil, fmt.Errorf("could not parse the type in this scope")
+	}
+	return probe, nil
+}
+
+func typewakeProbeGap(file *ast.SourceFile, at int) (*ast.Node, int, error) {
+	text := file.Text()
+	start := scanner.SkipTrivia(text, at)
+	token := astnav.GetTouchingToken(file, start)
+	var container *ast.Node
+	var before *ast.Node
+	gapStart := start
+	if start == len(text) && at >= file.EndOfFileToken.Pos() {
+		container, gapStart = file.AsNode(), file.EndOfFileToken.Pos()
+	} else if token != nil && token.Kind == ast.KindCloseBraceToken && token.Parent != nil &&
+		(token.Parent.Kind == ast.KindBlock || token.Parent.Kind == ast.KindModuleBlock) && token.Parent.End() == token.End() {
+		container, gapStart = token.Parent, token.Parent.StatementList().End()
+	} else {
+		for n := token; n != nil && n.Parent != nil; n = n.Parent {
+			if !n.Parent.CanHaveStatements() || n.Pos() > at || scanner.GetTokenPosOfNode(n, file, false) != start {
+				continue
+			}
+			if slices.Contains(n.Parent.Statements(), n) {
+				container, before, gapStart = n.Parent, n, n.Pos()
+				break
+			}
+		}
+	}
+	if container == nil || at < gapStart || at == 0 && scanner.GetShebang(text) != "" {
+		return nil, 0, fmt.Errorf("put --probe at the start of a statement in a block or before a closing brace")
+	}
+	for _, pragma := range file.Pragmas {
+		if at < pragma.End() {
+			return nil, 0, fmt.Errorf("put --probe after the file's compiler directives")
+		}
+	}
+	for _, directive := range file.CommentDirectives {
+		if directive.Loc.Pos() >= gapStart && directive.Loc.Pos() < at {
+			return nil, 0, fmt.Errorf("put --probe before the comment directive, not between it and its statement")
+		}
+	}
+
+	stmts := container.Statements()
+	index := len(stmts)
+	if before != nil {
+		index = slices.Index(stmts, before)
+		for _, doc := range before.JSDoc(file) {
+			if scanner.GetTokenPosOfNode(doc, file, false) < at {
+				return nil, 0, fmt.Errorf("put --probe before the documentation comment, not between it and its statement")
+			}
+		}
+		// A new declaration would end a script or function's directive prologue.
+		prologue := container.Kind == ast.KindSourceFile ||
+			container.Kind == ast.KindBlock && container.Parent != nil && ast.IsFunctionLike(container.Parent)
+		if prologue && slices.IndexFunc(stmts[:index+1], func(stmt *ast.Node) bool { return !ast.IsPrologueDirective(stmt) }) < 0 {
+			return nil, 0, fmt.Errorf("put --probe after the leading string directives")
+		}
+	}
+	return container, index, nil
+}
+
+func (p *typewakeProbe) diagnostics(diagnostics []*ast.Diagnostic) error {
+	var messages []string
+	for _, d := range diagnostics {
+		// The checker can report that the generated alias is unused. Only
+		// diagnostics from the user-supplied operand belong to the probe.
+		if d.File() == p.file && p.start <= d.Pos() && d.Pos() < p.end {
+			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(p.file, d.Pos())
+			messages = append(messages, fmt.Sprintf("probe:%d:%d: TS%d: %s", line-p.firstLine+1, col+1, d.Code(), d.Localize(locale.Default)))
+		}
+	}
+	if len(messages) > 0 {
+		return fmt.Errorf("%s", strings.Join(messages, "\n"))
+	}
+	return nil
+}
+
+func (p *typewakeProbe) originalLine(file string, line int) (string, int) {
+	if file != p.file.FileName() || line < p.firstLine {
+		return file, line
+	}
+	if line >= p.firstLine+p.linesAdded {
+		return file, line - p.linesAdded
+	}
+	return "<probe>", line - p.firstLine
+}
+
+func (p *typewakeProbe) originalLocations(events []checker.TypewakeEvent) {
+	for i := range events {
+		event := &events[i]
+		event.File, event.Line = p.originalLine(event.File, event.Line)
+		if event.File == "<probe>" && event.Alias == p.name {
+			event.Alias = ""
+		}
+	}
 }
 
 type typewakeLimit struct {
@@ -488,7 +756,7 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 		report.diagnostics = append(report.diagnostics, typewakeCheckedDiagnostic{
 			typewakeDiagnostic: typewakeDiagnostic{
 				Code: d.Code(), Line: line + 1, Column: int(col) + 1,
-				Message: d.Localize(locale.Default), Details: typewakeDiagnostics(d.MessageChain()),
+				Message: d.Localize(locale.Default), Details: typewakeDiagnostics(d.MessageChain(), nil),
 			},
 			Source: source,
 		})
@@ -886,7 +1154,7 @@ func replayTypewakeTrace(events []checker.TypewakeEvent, omitted int, why func(u
 			fmt.Println("quit: leave typewake")
 			continue
 		case "why":
-			printTypewakeWhy(decisions[index], why, false)
+			printTypewakeWhy(decisions[index], why, nil, false)
 			continue
 		case "where", "w":
 			for at := decisions[index]; at.Step != 0; at = steps[at.Parent] {
@@ -1039,6 +1307,7 @@ func printTypewakeOrigins(events []checker.TypewakeEvent, steps map[uint64]check
 }
 
 type typewakeDiagnostic struct {
+	File         string               `json:"file,omitempty"`
 	Code         int32                `json:"code"`
 	Line         int                  `json:"line,omitempty"`
 	Column       int                  `json:"column,omitempty"`
@@ -1047,16 +1316,28 @@ type typewakeDiagnostic struct {
 	Details      []typewakeDiagnostic `json:"details,omitempty"`
 }
 
-func typewakeDiagnostics(messages []*ast.Diagnostic) []typewakeDiagnostic {
+func typewakeDiagnostics(messages []*ast.Diagnostic, probe *typewakeProbe) []typewakeDiagnostic {
 	var details []typewakeDiagnostic
 	for _, message := range messages {
-		details = append(details, typewakeDiagnostic{Code: message.Code(), Message: message.Localize(locale.Default), Details: typewakeDiagnostics(message.MessageChain())})
+		detail := typewakeDiagnostic{Code: message.Code(), Message: message.Localize(locale.Default), Details: typewakeDiagnostics(message.MessageChain(), probe)}
+		if file := message.File(); probe != nil && file != nil && message.Pos() >= 0 {
+			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, message.Pos())
+			detail.File, detail.Line = probe.originalLine(file.FileName(), line+1)
+			detail.Column = int(col) + 1
+			for i := range detail.Details {
+				child := &detail.Details[i]
+				if child.File == detail.File && child.Line == detail.Line && child.Column == detail.Column {
+					child.File, child.Line, child.Column = "", 0, 0
+				}
+			}
+		}
+		details = append(details, detail)
 	}
 	return details
 }
 
-func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagnostic, outputJSON bool) int {
-	details := typewakeDiagnostics(why(event.Step))
+func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagnostic, probe *typewakeProbe, outputJSON bool) int {
+	details := typewakeDiagnostics(why(event.Step), probe)
 	note := ""
 	if event.Kind == "intersection-never" {
 		note = fmt.Sprintf("The checker instantiated %s as %s at %s:%d and reduced the intersection to %s.", event.Pattern, event.Check, tspath.GetBaseFileName(event.File), event.Line, event.Result)
@@ -1094,7 +1375,11 @@ func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagn
 
 func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 	for _, detail := range details {
-		fmt.Println(indent + detail.Message)
+		if detail.File != "" {
+			fmt.Printf("%s%s:%d:%d: %s\n", indent, detail.File, detail.Line, detail.Column, detail.Message)
+		} else {
+			fmt.Println(indent + detail.Message)
+		}
 		printTypewakeDiagnostics(detail.Details, indent+"  ")
 	}
 }
@@ -1138,7 +1423,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	}
 
 	locate := func(messages []*ast.Diagnostic) []typewakeDiagnostic {
-		result := typewakeDiagnostics(messages)
+		result := typewakeDiagnostics(messages, nil)
 		for i, message := range messages {
 			line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, message.Pos())
 			result[i].Line, result[i].Column = line+1, int(column)+1
@@ -1469,7 +1754,7 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	details := make([]typewakeDiagnostic, 0)
 	for _, diagnostic := range compiler.SortAndDeduplicateDiagnostics(diagnostics) {
 		if diagnostic.File() == file && diagnostic.Pos() < node.End() && diagnostic.End() >= start {
-			details = append(details, typewakeDiagnostics([]*ast.Diagnostic{diagnostic})...)
+			details = append(details, typewakeDiagnostics([]*ast.Diagnostic{diagnostic}, nil)...)
 		}
 	}
 	if outputJSON {
