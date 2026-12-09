@@ -35,6 +35,7 @@ Usage:
   typewake flow FILE:LINE:COLUMN       Why does this variable have this type?
   typewake call FILE:LINE:COLUMN       Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
+  typewake relation FILE --cost      Which type comparisons instantiated the most types?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
   typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type
   typewake tsc [options]              Run the bundled TypeScript compiler
@@ -48,7 +49,7 @@ Add --json for structured output. Run a command with --help for details.
 func runTypewakeTrace(args []string, command string) int {
 	var project, aliases, find string
 	var whyID uint64
-	var outputJSON, interactive, check bool
+	var outputJSON, interactive, check, relationCost bool
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	locationSpec := "FILE:LINE:COLUMN"
 	if command == "relation" {
@@ -71,6 +72,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "Use the line of the failing assignment or argument. Shows tested union members and reused comparisons.")
 			fmt.Fprintln(out, "A diagnostic location with a column also works; the check still covers the whole line.")
 			fmt.Fprintln(out, "Example: typewake relation src/index.ts:42")
+			fmt.Fprintln(out, "To find expensive type comparisons, use typewake relation src/index.ts --cost.")
 		case "trace":
 			fmt.Fprintln(out, "Point at a type reference, or pass a compiler diagnostic location with --check.")
 			fmt.Fprintln(out, "Example: typewake trace src/index.ts:42:18")
@@ -80,6 +82,9 @@ func runTypewakeTrace(args []string, command string) int {
 		}
 		fmt.Fprintln(out, "\n  --project PATH  Use this tsconfig.json or project directory (default: nearest tsconfig.json).")
 		fmt.Fprintln(out, "  --json          Print structured output.")
+		if command == "relation" {
+			fmt.Fprintln(out, "  --cost          Use FILE instead of FILE:LINE. Rank compatibility and inferred type argument checks by instantiations.")
+		}
 		if command == "trace" {
 			fmt.Fprintln(out, "  --check         Show project diagnostics beside the isolated type result.")
 			fmt.Fprintln(out, "  --match ALIASES Show named aliases (example: Parse,Inner:42).")
@@ -90,6 +95,9 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 	flags.StringVar(&project, "project", "", "path to a tsconfig.json")
 	flags.BoolVar(&outputJSON, "json", false, "emit JSON")
+	if command == "relation" {
+		flags.BoolVar(&relationCost, "cost", false, "rank compatibility and inferred type argument checks by instantiations")
+	}
 	if command == "trace" {
 		flags.BoolVar(&check, "check", false, "show project diagnostics beside the isolated type result")
 		flags.StringVar(&aliases, "match", "", "aliases to show, optionally followed by a source line")
@@ -135,19 +143,25 @@ func runTypewakeTrace(args []string, command string) int {
 		return typewakeUsageError("--check takes only --project and --json")
 	}
 
-	// Split from the right so a Windows drive letter stays part of the path.
-	location, last, ok := strings.CutLast(flags.Arg(0), ":")
-	fileName, lineText, colText := location, last, "1"
-	beforeColumn, middle, found := strings.CutLast(location, ":")
-	_, middleErr := strconv.ParseUint(middle, 10, 31)
-	if command != "relation" || found && middleErr == nil {
-		fileName, lineText, colText = beforeColumn, middle, last
-		ok = ok && found
-	}
-	line, lineErr := strconv.ParseUint(lineText, 10, 31)
-	col, colErr := strconv.ParseUint(colText, 10, 31)
-	if !ok || fileName == "" || lineErr != nil || colErr != nil || line == 0 || col == 0 {
-		return typewakeUsageError("expected " + locationSpec + " with positive numbers")
+	fileName := flags.Arg(0)
+	var line, col uint64
+	if !relationCost {
+		// Split from the right so a Windows drive letter stays part of the path.
+		location, last, ok := strings.CutLast(flags.Arg(0), ":")
+		lineText, colText := last, "1"
+		fileName = location
+		beforeColumn, middle, found := strings.CutLast(location, ":")
+		_, middleErr := strconv.ParseUint(middle, 10, 31)
+		if command != "relation" || found && middleErr == nil {
+			fileName, lineText, colText = beforeColumn, middle, last
+			ok = ok && found
+		}
+		var lineErr, colErr error
+		line, lineErr = strconv.ParseUint(lineText, 10, 31)
+		col, colErr = strconv.ParseUint(colText, 10, 31)
+		if !ok || fileName == "" || lineErr != nil || colErr != nil || line == 0 || col == 0 {
+			return typewakeUsageError("expected " + locationSpec + " with positive numbers")
+		}
 	}
 
 	sys := newSystem()
@@ -166,6 +180,11 @@ func runTypewakeTrace(args []string, command string) int {
 		return typewakeUsageError("file is not part of the TypeScript project: " + fileName)
 	}
 
+	if relationCost {
+		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
+		defer release()
+		return printTypewakeRelationCosts(c, file, outputJSON)
+	}
 	l := int(line) - 1
 	if l >= len(file.ECMALineMap()) {
 		return typewakeUsageError("line is outside the file")
@@ -1305,6 +1324,68 @@ func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 	}
 	if b.OmittedCandidates != 0 {
 		fmt.Printf("%s  %d more candidates omitted\n", indent, b.OmittedCandidates)
+	}
+}
+
+func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, outputJSON bool) int {
+	out := c.TypewakeRelationCosts(context.Background(), file)
+	if outputJSON {
+		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+			return typewakeUsageError(err.Error())
+		}
+		return 0
+	}
+	if len(out.ConstraintChecks)+len(out.CompatibilityChecks) == 0 {
+		fmt.Println("No recorded type comparisons instantiated types in this file.")
+		return 0
+	}
+	if len(out.ConstraintChecks) > 0 {
+		fmt.Println("Inferred type argument constraint comparisons, ranked by instantiations excluding nested comparisons:")
+	}
+	for _, item := range out.ConstraintChecks {
+		at := item.At
+		fmt.Printf("%d:%d-%d:%d %s: %d instantiations", at.Line, at.Column, at.EndLine, at.EndColumn, item.Parameter, item.OwnedInstantiations)
+		if item.OwnedInstantiations != item.InclusiveInstantiations {
+			fmt.Printf(" (%d including nested comparisons)", item.InclusiveInstantiations)
+		}
+		fmt.Printf("\n  %s → %s (%s)\n", item.Inferred, item.Constraint, item.Outcome)
+		if decl := item.ParameterDeclaration; decl != nil {
+			fmt.Printf("  Declared at %s:%d:%d\n", decl.File, decl.Line, decl.Column)
+		}
+		printTypewakeMemberCosts(item.Members)
+	}
+	if out.OmittedChecks != 0 {
+		fmt.Printf("%d more comparisons omitted.\n", out.OmittedChecks)
+	}
+	if len(out.CompatibilityChecks) > 0 {
+		fmt.Println("Compatibility checks for assignments, arguments, and returns:")
+		for _, item := range out.CompatibilityChecks {
+			at := item.At
+			fmt.Printf("%d:%d-%d:%d: %d instantiations", at.Line, at.Column, at.EndLine, at.EndColumn, item.OwnedInstantiations)
+			if item.OwnedInstantiations != item.InclusiveInstantiations {
+				fmt.Printf(" (%d including nested comparisons)", item.InclusiveInstantiations)
+			}
+			fmt.Printf("\n  %s → %s (%s)\n", item.Source, item.Target, item.Outcome)
+			printTypewakeMemberCosts(item.Members)
+		}
+		if out.OmittedCompatibilityChecks != 0 {
+			fmt.Printf("%d more comparisons omitted.\n", out.OmittedCompatibilityChecks)
+		}
+	}
+	return 0
+}
+
+func printTypewakeMemberCosts(members []checker.TypewakeMemberCost) {
+	for _, member := range members {
+		fmt.Printf("  %s: %d instantiations in this member", member.Name, member.OwnedInstantiations)
+		if d := member.Declaration; d != nil {
+			fmt.Printf(" (%s:%d:%d)", d.File, d.Line, d.Column)
+		}
+		fmt.Println()
+		if len(member.ExamplePath) > 1 {
+			fmt.Printf("    Example comparison path: %s\n", strings.Join(member.ExamplePath, " → "))
+		}
 	}
 }
 
