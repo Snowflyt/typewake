@@ -2,7 +2,9 @@
 
 Typewake inspects what TypeScript's checker did at a source location. It can show why a conditional type took a branch, what a generic call inferred, how a variable narrowed, and which type comparisons did the most instantiation work.
 
-It uses the TypeScript 7.0.2 checker and runs in the terminal. Use `tsc` to find the error, then point Typewake at the check you want to understand.
+It bundles the TypeScript 7.0.2 checker (the Go implementation), not your project's installed TypeScript. Use `tsc` to find the error, then point Typewake at the check you want to understand.
+
+![Terminal recording: Typewake traces the failed match and probes the route with a trailing slash](docs/route.gif)
 
 ## Install
 
@@ -44,8 +46,6 @@ type RouteParams<T extends string> = T extends `${string}:${infer Name}/${infer 
     : never;
 ```
 
-![Terminal recording: Typewake traces the failed match and probes the route with a trailing slash](docs/route.gif)
-
 ## What else can I inspect?
 
 | Question                                                         | Command                              |
@@ -58,7 +58,7 @@ type RouteParams<T extends string> = T extends `${string}:${infer Name}/${infer 
 
 For example, run `typewake relation compare.ts:10 --cost` on [`compare.ts`](examples/compare.ts). The assignment succeeds, but most of its comparison work happens inside `service.execute`. The numbers are instantiations attributed to comparisons, not elapsed time or a complete profile of the file.
 
-Typewake uses the nearest `tsconfig.json` by default. The file must be included in that project. Pass `--project` to select a different config. Locations use one-based lines and UTF-16 columns. The inspection commands support `--json`. Use `typewake tsc` to run the bundled compiler normally.
+Typewake uses the nearest `tsconfig.json` by default. If the root config only lists project references, pass the config that includes the file, for example `--project tsconfig.app.json`. Locations use one-based lines and UTF-16 columns. The inspection commands support `--json`. Use `typewake tsc` to run the bundled compiler normally.
 
 [Command reference](docs/commands.md) · [Packaging](docs/releases.md)
 
