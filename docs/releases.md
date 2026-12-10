@@ -14,4 +14,4 @@ After building all six, run `npm run pack:npm`. It verifies the archive checksum
 
 ## Record the README demo
 
-Install [VHS](https://github.com/charmbracelet/vhs), build Typewake, then run `vhs docs/route.tape` from the root of this repository. It writes `docs/route.gif`.
+Install [VHS](https://github.com/charmbracelet/vhs), build typewake, then run `vhs docs/route.tape` from the root of this repository. It writes `docs/route.gif`.

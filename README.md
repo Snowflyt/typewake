@@ -1,10 +1,10 @@
 # typewake
 
-Typewake inspects what TypeScript's checker did at a source location. It can show why a conditional type took a branch, what a generic call inferred, how a variable narrowed, and which type comparisons did the most instantiation work.
+typewake inspects what TypeScript's checker did at a source location. It can show why a conditional type took a branch, what a generic call inferred, how a variable narrowed, and which type comparisons did the most instantiation work.
 
-It bundles the TypeScript 7.0.2 checker (the Go implementation), not your project's installed TypeScript. Use `tsc` to find the error, then point Typewake at the check you want to understand.
+It bundles the TypeScript 7.0.2 checker (the Go implementation), not your project's installed TypeScript. Use `tsc` to find the error, then point typewake at the check you want to understand.
 
-![Terminal recording: Typewake traces the failed match and probes the route with a trailing slash](docs/route.gif)
+![Terminal recording: typewake traces the failed match and probes the route with a trailing slash](docs/route.gif)
 
 ## Try it
 
@@ -18,7 +18,7 @@ npm run build
 
 The executable is `./dist/typewake` (`dist/typewake.exe` on Windows). It runs without Node.js or Go. The build also produces a stock TypeScript compiler for comparison tests.
 
-If you have a native archive, use `./typewake` (`typewake.exe` on Windows) from the extracted folder. If Typewake is on your PATH, use `typewake` and run the examples from a [source checkout](https://github.com/Snowflyt/typewake).
+If you have a native archive, use `./typewake` (`typewake.exe` on Windows) from the extracted folder. If typewake is on your PATH, use `typewake` and run the examples from a [source checkout](https://github.com/Snowflyt/typewake).
 
 ## Why did this type lose a route parameter?
 
@@ -64,10 +64,10 @@ type RouteParams<T extends string> = T extends `${string}:${infer Name}/${infer 
 
 For example, run `./dist/typewake relation examples/compare.ts:10 --cost`. The assignment succeeds, but most of its comparison work happens inside `service.execute`. The numbers are instantiations attributed to comparisons, not elapsed time or a complete profile of the file.
 
-Typewake uses the nearest `tsconfig.json` by default. If the root config only lists project references, pass the config that includes the file, for example `--project tsconfig.app.json`. Locations use one-based lines and UTF-16 columns. The inspection commands support `--json`. Use `typewake tsc` to run the bundled compiler normally.
+typewake uses the nearest `tsconfig.json` by default. If the root config only lists project references, pass the config that includes the file, for example `--project tsconfig.app.json`. Locations use one-based lines and UTF-16 columns. The inspection commands support `--json`. Use `typewake tsc` to run the bundled compiler normally.
 
 [Command reference](docs/commands.md) · [Packaging](docs/releases.md)
 
 ## License
 
-Typewake is licensed under [MPL-2.0](LICENSE). The bundled TypeScript and Go code retain their [upstream licenses](LICENSES/).
+typewake is licensed under [MPL-2.0](LICENSE). The bundled TypeScript and Go code retain their [upstream licenses](LICENSES/).
