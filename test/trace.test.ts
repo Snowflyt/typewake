@@ -2750,3 +2750,81 @@ void test("README examples work from the repository root", () => {
   assert.match(cost.stdout, /Source<string> → Target<string> \(accepted\)/);
   assert.match(cost.stdout, /Example comparison path: service → execute/);
 });
+
+void test("relation --cost attributes a deferred type assertion to its full expression", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-assertion-cost-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "assertion.ts");
+  writeFileSync(
+    input,
+    [
+      "interface Source<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+      "interface Target<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+      "declare const s: Source<string>;",
+      "export const same = s as Source<string>;",
+      "export const out =",
+      "  s as Target<",
+      "    string",
+      "  >;",
+      "export const wrong = { x: 1 } as { y: number };",
+      "declare const numericSource: Source<number>;",
+      "declare const numericTarget: Target<number>;",
+      "export const ordinary = numericSource === numericTarget;",
+    ].join("\n"),
+  );
+
+  type Report = {
+    fileCheckInstantiations: number;
+    compatibilityChecks?: {
+      kind?: string;
+      stage?: string;
+      at: { line: number; column: number; endLine: number; endColumn: number };
+      source: string;
+      target: string;
+      outcome: string;
+      ownedInstantiations: number;
+    }[];
+  };
+  const cost = (at: string) => {
+    const run = spawnSync(typewake, ["relation", at, "--cost", "--json"], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout) as Report;
+  };
+
+  const report = cost(input);
+  const check = report.compatibilityChecks?.find((item) => item.kind === "assertion");
+  assert.ok(check, JSON.stringify(report));
+  const { line, column, endLine, endColumn } = check.at;
+  assert.deepEqual([line, column, endLine, endColumn], [6, 3, 8, 4]);
+  assert.equal(check.source, "Target<string>");
+  assert.equal(check.target, "Source<string>");
+  assert.equal(check.stage, "initial-overlap");
+  assert.equal(check.outcome, "true");
+  assert.ok(check.ownedInstantiations > 0);
+  assert.ok(check.ownedInstantiations <= report.fileCheckInstantiations);
+
+  assert.deepEqual(cost(input + ":6").compatibilityChecks, [check]);
+  // The identity assertion has no cost. The continuation line and the
+  // ordinary equality comparison must not produce an assertion row.
+  for (const noCostLine of ["4", "7", "12"]) {
+    assert.equal(cost(`${input}:${noCostLine}`).compatibilityChecks, undefined);
+  }
+
+  const plain = spawnSync(typewake, ["relation", input + ":6", "--cost"], { encoding: "utf8" });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /6:3-8:4 assertion: \d+ instantiations/);
+  assert.match(plain.stdout, /initial overlap check: true/);
+
+  const options = ["--noEmit", "--extendedDiagnostics", "--singleThreaded", input];
+  const before = compile(stock, options);
+  const after = compile(typewake, options);
+  assert.match(before.stdout, /error TS2352:/);
+  assert.equal(after.status, before.status);
+  assert.equal(after.stdout.split(/^Files:/m)[0], before.stdout.split(/^Files:/m)[0]);
+  assert.equal(
+    /^Instantiations:\s+(\d+)$/m.exec(after.stdout)?.[1],
+    /^Instantiations:\s+(\d+)$/m.exec(before.stdout)?.[1],
+  );
+});
