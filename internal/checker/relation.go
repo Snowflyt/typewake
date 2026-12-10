@@ -1,6 +1,7 @@
 package checker
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -358,7 +359,25 @@ type typewakeCostCheck struct {
 	kind             string
 }
 
+type TypewakeProjectCostFile struct {
+	File                string `json:"file"`
+	OwnedInstantiations uint64 `json:"ownedInstantiations"`
+}
+
+type TypewakeProjectCostSite struct {
+	At                  TypewakeRelationSpan `json:"at"`
+	OwnedInstantiations uint32               `json:"ownedInstantiations"`
+}
+
+type typewakeProjectFileCost struct {
+	file         *ast.SourceFile
+	owned        uint64
+	hottest      *ast.Node
+	hottestOwned uint32
+}
+
 type typewakeRelationCosts struct {
+	project                    map[*ast.SourceFile]*typewakeProjectFileCost
 	file                       *ast.SourceFile
 	line                       int
 	active                     *typewakeCostFrame
@@ -480,6 +499,26 @@ func (capture *typewakeRankedChecks) remember(check typewakeCostCheck) {
 	}
 }
 
+func (capture *typewakeRelationCosts) tracks(file *ast.SourceFile) bool {
+	return file != nil && (capture.project != nil || file == capture.file)
+}
+
+func (capture *typewakeRelationCosts) remember(file *ast.SourceFile, check typewakeCostCheck, ranked *typewakeRankedChecks) {
+	if capture.project == nil {
+		ranked.remember(check)
+		return
+	}
+	row := capture.project[file]
+	if row == nil {
+		row = &typewakeProjectFileCost{file: file}
+		capture.project[file] = row
+	}
+	row.owned += uint64(check.owned)
+	if check.owned > row.hottestOwned {
+		row.hottest, row.hottestOwned = check.node, check.owned
+	}
+}
+
 func (capture *typewakeRelationCosts) includes(node *ast.Node) bool {
 	if capture.line == 0 {
 		return true
@@ -494,8 +533,12 @@ func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parame
 		return n.compareTypes(source, target, false)
 	}
 	node := c.currentNode
+	var file *ast.SourceFile
+	if node != nil {
+		file = ast.GetSourceFileOfNode(node)
+	}
 	parent := capture.active
-	frame := &typewakeCostFrame{collect: node != nil && ast.GetSourceFileOfNode(node) == capture.file}
+	frame := &typewakeCostFrame{collect: capture.project == nil && capture.tracks(file)}
 	capture.active = frame
 	start := c.TotalInstantiationCount
 	result := n.compareTypes(source, target, false)
@@ -513,8 +556,8 @@ func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parame
 			parent.stack[n-1].children += inclusive
 		}
 	}
-	if owned != 0 && frame.collect && capture.includes(node) {
-		capture.constraints.remember(typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies, ""})
+	if owned != 0 && capture.tracks(file) && capture.includes(node) {
+		capture.remember(file, typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies, ""}, &capture.constraints)
 	}
 	return result
 }
@@ -525,10 +568,14 @@ func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Rel
 	// check's first attempt is timed; error elaboration is a separate step.
 	if capture == nil || capture.active != nil ||
 		(relation != c.assignableRelation && (kind != "assertion" || relation != c.comparableRelation)) ||
-		anchor == nil || ast.GetSourceFileOfNode(anchor) != capture.file {
+		anchor == nil {
 		return c.isTypeRelatedTo(source, target, relation)
 	}
-	frame := &typewakeCostFrame{collect: true}
+	file := ast.GetSourceFileOfNode(anchor)
+	if !capture.tracks(file) {
+		return c.isTypeRelatedTo(source, target, relation)
+	}
+	frame := &typewakeCostFrame{collect: capture.project == nil}
 	capture.active = frame
 	start := c.TotalInstantiationCount
 	ok := c.isTypeRelatedTo(source, target, relation)
@@ -539,7 +586,7 @@ func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Rel
 		if ok {
 			result = TernaryTrue
 		}
-		capture.compatibility.remember(typewakeCostCheck{anchor, nil, source, target, result, owned, inclusive, frame.tallies, kind})
+		capture.remember(file, typewakeCostCheck{anchor, nil, source, target, result, owned, inclusive, frame.tallies, kind}, &capture.compatibility)
 	}
 	return ok
 }
@@ -548,6 +595,37 @@ func typewakeRelationSpan(file *ast.SourceFile, node *ast.Node) TypewakeRelation
 	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
 	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, node.End())
 	return TypewakeRelationSpan{file.FileName(), line + 1, int(column) + 1, endLine + 1, int(endColumn) + 1}
+}
+
+// Capture only the supplied semantic check. Its caller controls source order.
+func (c *Checker) TypewakeProjectRelationCosts(check func()) ([]TypewakeProjectCostFile, *TypewakeProjectCostSite) {
+	capture := &typewakeRelationCosts{project: make(map[*ast.SourceFile]*typewakeProjectFileCost)}
+	func() {
+		c.typewakeRelationCosts = capture
+		defer func() { c.typewakeRelationCosts = nil }()
+		check()
+	}()
+
+	rows := make([]*typewakeProjectFileCost, 0, len(capture.project))
+	for _, row := range capture.project {
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b *typewakeProjectFileCost) int {
+		if diff := cmp.Compare(b.owned, a.owned); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(a.file.FileName(), b.file.FileName())
+	})
+	files := make([]TypewakeProjectCostFile, 0, len(rows))
+	for _, row := range rows {
+		files = append(files, TypewakeProjectCostFile{row.file.FileName(), row.owned})
+	}
+	var next *TypewakeProjectCostSite
+	if len(rows) != 0 {
+		best := rows[0]
+		next = &TypewakeProjectCostSite{typewakeRelationSpan(best.file, best.hottest), best.hottestOwned}
+	}
+	return files, next
 }
 
 func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFile, line int) TypewakeRelationCostReport {
