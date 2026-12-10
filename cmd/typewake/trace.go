@@ -1687,14 +1687,22 @@ func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, line i
 		fmt.Printf("%d more comparisons omitted.\n", out.OmittedChecks)
 	}
 	if len(out.CompatibilityChecks) > 0 {
-		fmt.Println("Compatibility checks for assignments, arguments, and returns:")
+		fmt.Println("Compatibility checks for assignments, arguments, returns, and assertions:")
 		for _, item := range out.CompatibilityChecks {
 			at := item.At
-			fmt.Printf("%d:%d-%d:%d: %d instantiations", at.Line, at.Column, at.EndLine, at.EndColumn, item.OwnedInstantiations)
+			label := ""
+			if item.Kind == "assertion" {
+				label = " assertion"
+			}
+			fmt.Printf("%d:%d-%d:%d%s: %d instantiations", at.Line, at.Column, at.EndLine, at.EndColumn, label, item.OwnedInstantiations)
 			if item.OwnedInstantiations != item.InclusiveInstantiations {
 				fmt.Printf(" (%d including nested comparisons)", item.InclusiveInstantiations)
 			}
-			fmt.Printf("\n  %s → %s (%s)\n", item.Source, item.Target, item.Outcome)
+			outcome := item.Outcome
+			if item.Stage == "initial-overlap" {
+				outcome = "initial overlap check: " + outcome
+			}
+			fmt.Printf("\n  %s → %s (%s)\n", item.Source, item.Target, outcome)
 			printTypewakeMemberCosts(item.Members)
 		}
 		if out.OmittedCompatibilityChecks != 0 {

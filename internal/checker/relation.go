@@ -3,6 +3,7 @@ package checker
 import (
 	"context"
 	"slices"
+	"strconv"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/scanner"
@@ -325,6 +326,8 @@ type TypewakeConstraintCost struct {
 }
 
 type TypewakeCompatibilityCost struct {
+	Stage                   string               `json:"stage,omitempty"`
+	Kind                    string               `json:"kind,omitempty"`
 	At                      TypewakeRelationSpan `json:"at"`
 	Source                  string               `json:"source"`
 	Target                  string               `json:"target"`
@@ -352,6 +355,7 @@ type typewakeCostCheck struct {
 	result           Ternary
 	owned, inclusive uint32
 	members          []typewakeMemberTally
+	kind             string
 }
 
 type typewakeRelationCosts struct {
@@ -510,16 +514,17 @@ func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parame
 		}
 	}
 	if owned != 0 && frame.collect && capture.includes(node) {
-		capture.constraints.remember(typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies})
+		capture.constraints.remember(typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies, ""})
 	}
 	return result
 }
 
-func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Relation, anchor *ast.Node) bool {
+func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Relation, anchor *ast.Node, kind string) bool {
 	capture := c.typewakeRelationCosts
 	// Nested work stays inside the active comparison. Only the explicit
 	// check's first attempt is timed; error elaboration is a separate step.
-	if capture == nil || capture.active != nil || relation != c.assignableRelation ||
+	if capture == nil || capture.active != nil ||
+		(relation != c.assignableRelation && (kind != "assertion" || relation != c.comparableRelation)) ||
 		anchor == nil || ast.GetSourceFileOfNode(anchor) != capture.file {
 		return c.isTypeRelatedTo(source, target, relation)
 	}
@@ -534,7 +539,7 @@ func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Rel
 		if ok {
 			result = TernaryTrue
 		}
-		capture.compatibility.remember(typewakeCostCheck{anchor, nil, source, target, result, owned, inclusive, frame.tallies})
+		capture.compatibility.remember(typewakeCostCheck{anchor, nil, source, target, result, owned, inclusive, frame.tallies, kind})
 	}
 	return ok
 }
@@ -592,11 +597,18 @@ func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFil
 		out.ConstraintChecks = append(out.ConstraintChecks, item)
 	}
 	for _, check := range capture.compatibility.top[:capture.compatibility.retained] {
+		stage, outcome := "", typewakeOutcome(check.result)
+		if check.kind == "assertion" {
+			// This is the initial reverse overlap test, not the cast’s final result.
+			stage, outcome = "initial-overlap", strconv.FormatBool(check.result == TernaryTrue)
+		}
 		out.CompatibilityChecks = append(out.CompatibilityChecks, TypewakeCompatibilityCost{
+			Kind:                    check.kind,
+			Stage:                   stage,
 			At:                      typewakeRelationSpan(file, check.node),
 			Source:                  format(check.source),
 			Target:                  format(check.target),
-			Outcome:                 typewakeOutcome(check.result),
+			Outcome:                 outcome,
 			OwnedInstantiations:     check.owned,
 			InclusiveInstantiations: check.inclusive,
 			Members:                 typewakeRankedMembers(check.members),
