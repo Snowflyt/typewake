@@ -2651,6 +2651,23 @@ void test("relation --cost attributes ordinary assignment checks to compared mem
   assert.deepEqual(member.examplePath, ["service", "execute"]);
   assert.ok(!report.compatibilityChecks.some((entry) => entry.at.line === 4));
 
+  const focused = spawnSync(typewake, ["relation", `${input}:5`, "--cost", "--json"], {
+    encoding: "utf8",
+  });
+  assert.equal(focused.status, 0, focused.stderr);
+  const selected = JSON.parse(focused.stdout) as typeof report & { line: number };
+  assert.equal(selected.line, 5);
+  assert.equal(selected.fileCheckInstantiations, report.fileCheckInstantiations);
+  assert.deepEqual(selected.compatibilityChecks, [check]);
+
+  const empty = spawnSync(typewake, ["relation", `${input}:4`, "--cost"], { encoding: "utf8" });
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.match(empty.stdout, /No recorded type comparisons starting on line 4/);
+
+  const outside = spawnSync(typewake, ["relation", `${input}:42`, "--cost"], { encoding: "utf8" });
+  assert.equal(outside.status, 2);
+  assert.match(outside.stderr, /line is outside the file/);
+
   const before = compile(stock, ["--noEmit", "--extendedDiagnostics", input]);
   const after = compile(typewake, ["--noEmit", "--extendedDiagnostics", input]);
   assert.equal(before.status, 0, before.stderr);

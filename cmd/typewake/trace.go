@@ -37,7 +37,7 @@ Usage:
   typewake flow FILE:LINE:COLUMN       Why does this variable have this type?
   typewake call FILE:LINE:COLUMN       Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
-  typewake relation FILE --cost      Which type comparisons instantiated the most types?
+  typewake relation FILE[:LINE] --cost  Which type comparisons instantiated the most types?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
   typewake trace FILE:LINE --probe TYPE   Try a type in scope without editing the project
   typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type
@@ -79,7 +79,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "Use the line of the failing assignment or argument. Shows tested union members and reused comparisons.")
 			fmt.Fprintln(out, "A diagnostic location with a column also works; the check still covers the whole line.")
 			fmt.Fprintln(out, "Example: typewake relation src/index.ts:42")
-			fmt.Fprintln(out, "To find expensive type comparisons, use typewake relation src/index.ts --cost.")
+			fmt.Fprintln(out, "To find expensive type comparisons, use typewake relation src/index.ts --cost (or src/index.ts:42 to focus on one line).")
 		case "trace":
 			fmt.Fprintln(out, "Point at a type reference, or pass a compiler diagnostic location with --check.")
 			fmt.Fprintln(out, "Example: typewake trace src/index.ts:42:18")
@@ -90,7 +90,7 @@ func runTypewakeTrace(args []string, command string) int {
 		fmt.Fprintln(out, "\n  --project PATH  Use this tsconfig.json or project directory (default: nearest tsconfig.json).")
 		fmt.Fprintln(out, "  --json          Print structured output.")
 		if command == "relation" {
-			fmt.Fprintln(out, "  --cost          Use FILE instead of FILE:LINE. Rank compatibility and inferred type argument checks by instantiations.")
+			fmt.Fprintln(out, "  --cost          Rank comparisons by instantiations in FILE or starting on FILE:LINE.")
 		}
 		if command == "trace" {
 			fmt.Fprintln(out, "  --probe TYPE    Evaluate one type before a statement or closing brace on FILE:LINE, without editing the project.")
@@ -165,7 +165,7 @@ func runTypewakeTrace(args []string, command string) int {
 
 	fileName := flags.Arg(0)
 	var line, col uint64
-	if !relationCost {
+	if !relationCost || strings.LastIndex(fileName, ":") > 1 {
 		// Split from the right so a Windows drive letter stays part of the path.
 		location, last, ok := strings.CutLast(flags.Arg(0), ":")
 		lineText, colText := last, "1"
@@ -208,7 +208,10 @@ func runTypewakeTrace(args []string, command string) int {
 	if relationCost {
 		c, release := program.GetTypeCheckerForFileExclusive(context.Background(), file)
 		defer release()
-		return printTypewakeRelationCosts(c, file, outputJSON)
+		if line > uint64(len(file.ECMALineMap())) {
+			return typewakeUsageError("line is outside the file")
+		}
+		return printTypewakeRelationCosts(c, file, int(line), outputJSON)
 	}
 	l := int(line) - 1
 	if l >= len(file.ECMALineMap()) {
@@ -1612,8 +1615,8 @@ func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 	}
 }
 
-func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, outputJSON bool) int {
-	out := c.TypewakeRelationCosts(context.Background(), file)
+func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, line int, outputJSON bool) int {
+	out := c.TypewakeRelationCosts(context.Background(), file, line)
 	if outputJSON {
 		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
 		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
@@ -1622,7 +1625,11 @@ func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, output
 		return 0
 	}
 	if len(out.ConstraintChecks)+len(out.CompatibilityChecks) == 0 {
-		fmt.Println("No recorded type comparisons instantiated types in this file.")
+		if line == 0 {
+			fmt.Println("No recorded type comparisons instantiated types in this file.")
+		} else {
+			fmt.Printf("No recorded type comparisons starting on line %d instantiated types.\n", line)
+		}
 		return 0
 	}
 	if len(out.ConstraintChecks) > 0 {

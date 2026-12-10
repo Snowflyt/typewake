@@ -337,6 +337,7 @@ type TypewakeCompatibilityCost struct {
 type TypewakeRelationCostReport struct {
 	SchemaVersion              int                         `json:"schemaVersion"`
 	File                       string                      `json:"file"`
+	Line                       int                         `json:"line,omitempty"`
 	FileCheckInstantiations    uint32                      `json:"fileCheckInstantiations"`
 	ConstraintChecks           []TypewakeConstraintCost    `json:"constraintChecks"`
 	OmittedChecks              int                         `json:"omittedChecks"`
@@ -355,6 +356,7 @@ type typewakeCostCheck struct {
 
 type typewakeRelationCosts struct {
 	file                       *ast.SourceFile
+	line                       int
 	active                     *typewakeCostFrame
 	constraints, compatibility typewakeRankedChecks
 }
@@ -474,6 +476,14 @@ func (capture *typewakeRankedChecks) remember(check typewakeCostCheck) {
 	}
 }
 
+func (capture *typewakeRelationCosts) includes(node *ast.Node) bool {
+	if capture.line == 0 {
+		return true
+	}
+	line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(capture.file, scanner.GetTokenPosOfNode(node, capture.file, false))
+	return line+1 == capture.line
+}
+
 func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parameter, source, target *Type) Ternary {
 	capture := c.typewakeRelationCosts
 	if capture == nil {
@@ -499,7 +509,7 @@ func (c *Checker) typewakeCompareInferenceConstraint(n *InferenceContext, parame
 			parent.stack[n-1].children += inclusive
 		}
 	}
-	if owned != 0 && frame.collect {
+	if owned != 0 && frame.collect && capture.includes(node) {
 		capture.constraints.remember(typewakeCostCheck{node, parameter.Symbol(), source, target, result, owned, inclusive, frame.tallies})
 	}
 	return result
@@ -519,7 +529,7 @@ func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Rel
 	ok := c.isTypeRelatedTo(source, target, relation)
 	capture.active = nil
 	inclusive := c.TotalInstantiationCount - start
-	if owned := inclusive - frame.children; owned != 0 {
+	if owned := inclusive - frame.children; owned != 0 && capture.includes(anchor) {
 		result := TernaryFalse
 		if ok {
 			result = TernaryTrue
@@ -535,8 +545,8 @@ func typewakeRelationSpan(file *ast.SourceFile, node *ast.Node) TypewakeRelation
 	return TypewakeRelationSpan{file.FileName(), line + 1, int(column) + 1, endLine + 1, int(endColumn) + 1}
 }
 
-func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFile) TypewakeRelationCostReport {
-	capture := &typewakeRelationCosts{file: file}
+func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFile, line int) TypewakeRelationCostReport {
+	capture := &typewakeRelationCosts{file: file, line: line}
 	start := c.TotalInstantiationCount
 	func() {
 		c.typewakeRelationCosts = capture
@@ -546,6 +556,7 @@ func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFil
 	out := TypewakeRelationCostReport{
 		SchemaVersion:              1,
 		File:                       file.FileName(),
+		Line:                       line,
 		FileCheckInstantiations:    c.TotalInstantiationCount - start,
 		ConstraintChecks:           make([]TypewakeConstraintCost, 0, capture.constraints.retained),
 		OmittedChecks:              capture.constraints.seen - capture.constraints.retained,
