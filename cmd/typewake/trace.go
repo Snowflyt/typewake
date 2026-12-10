@@ -35,7 +35,7 @@ func printTypewakeHelp() {
 
 Usage:
   typewake flow FILE:LINE:COLUMN       Why does this variable have this type?
-  typewake call FILE:LINE:COLUMN       Explain a call or follow a TS7023 location.
+  typewake call FILE:LINE[:COLUMN]     Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake relation FILE[:LINE] --cost  Which type comparisons instantiated the most types?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
@@ -55,6 +55,9 @@ func runTypewakeTrace(args []string, command string) int {
 	var outputJSON, interactive, check, relationCost bool
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	locationSpec := "FILE:LINE:COLUMN"
+	if command == "call" {
+		locationSpec = "FILE:LINE[:COLUMN]"
+	}
 	if command == "relation" {
 		locationSpec = "FILE:LINE"
 	}
@@ -71,7 +74,8 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "Loop steps follow the checker’s order, showing both the loop header and the read that used its type.")
 			fmt.Fprintln(out, "Example: typewake flow src/index.ts:42:18")
 		case "call":
-			fmt.Fprintln(out, "Point inside the call, on the callee or an argument.")
+			fmt.Fprintln(out, "Use the line where a call starts. If several calls start there, add the column shown for the one you want.")
+			fmt.Fprintln(out, "A column can also point inside the call, on the callee or an argument.")
 			fmt.Fprintln(out, "For TS7023, use the function-name location from the diagnostic to follow a recorded recursive call.")
 			fmt.Fprintln(out, "Shows inferred types and what the call returns, even if the error is outside it.")
 			fmt.Fprintln(out, "Example: typewake call src/index.ts:42:18")
@@ -165,6 +169,7 @@ func runTypewakeTrace(args []string, command string) int {
 
 	fileName := flags.Arg(0)
 	var line, col uint64
+	var hasColumn bool
 	if !relationCost || strings.LastIndex(fileName, ":") > 1 {
 		// Split from the right so a Windows drive letter stays part of the path.
 		location, last, ok := strings.CutLast(flags.Arg(0), ":")
@@ -177,7 +182,8 @@ func runTypewakeTrace(args []string, command string) int {
 			if found && middleErr == nil {
 				return typewakeUsageError("--probe takes FILE:LINE without a column")
 			}
-		} else if command != "relation" || found && middleErr == nil {
+		} else if (command != "relation" && command != "call") || found && middleErr == nil {
+			hasColumn = true
 			fileName, lineText, colText = beforeColumn, middle, last
 			ok = ok && found
 		}
@@ -253,15 +259,33 @@ func runTypewakeTrace(args []string, command string) int {
 		return printTypewakeFlow(c, file, node, outputJSON)
 	}
 	if command == "call" {
-		if node != nil && node.Parent != nil && ast.IsFunctionLike(node.Parent) &&
-			ast.GetNameOfDeclaration(node.Parent) == node &&
-			position >= scanner.GetTokenPosOfNode(node, file, false) && position < node.End() {
-			node = node.Parent
-		} else {
-			for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
-				node = node.Parent
+		if !hasColumn {
+			calls := typewakeCallsStartingOnLine(file, l)
+			switch len(calls) {
+			case 0:
+				return typewakeUsageError("no call starts on that line; give a column inside the call or use its starting line")
+			case 1:
+				node = calls[0]
+			default:
+				var choices []string
+				for _, call := range calls {
+					at := scanner.GetTokenPosOfNode(call, file, false)
+					if typewakeCallAt(file, at) != call {
+						// Chained calls can share a first token but end at different parentheses.
+						at = call.End() - 1
+					}
+					line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, at)
+					snippet, _, multiline := strings.Cut(scanner.GetTextOfNode(call), "\n")
+					if multiline {
+						snippet = strings.TrimRight(snippet, " \t\r") + " …"
+					}
+					choices = append(choices, fmt.Sprintf("%s:%d:%d  %s", inputFileName, line+1, column+1, snippet))
+				}
+				return typewakeUsageError("multiple calls start on that line; choose a location:\n  " + strings.Join(choices, "\n  "))
 			}
-			if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+		} else {
+			node = typewakeCallAt(file, position)
+			if node == nil {
 				return typewakeUsageError("no call at that position; point at the callee, an argument, or the TS7023 diagnostic location")
 			}
 		}
@@ -1365,6 +1389,46 @@ func printTypewakeDiagnostics(details []typewakeDiagnostic, indent string) {
 		}
 		printTypewakeDiagnostics(detail.Details, indent+"  ")
 	}
+}
+
+func typewakeCallsStartingOnLine(file *ast.SourceFile, line int) []*ast.Node {
+	lines := file.ECMALineMap()
+	start, end := int(lines[line]), len(file.Text())
+	if line+1 < len(lines) {
+		end = int(lines[line+1])
+	}
+	var calls []*ast.Node
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if node.End() <= start || node.Pos() >= end {
+			return false
+		}
+		if ast.IsCallExpression(node) || ast.IsNewExpression(node) {
+			at := scanner.GetTokenPosOfNode(node, file, false)
+			if start <= at && at < end {
+				calls = append(calls, node)
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	file.ForEachChild(visit)
+	return calls
+}
+
+func typewakeCallAt(file *ast.SourceFile, position int) *ast.Node {
+	node := astnav.GetTouchingToken(file, position)
+	if node != nil && node.Parent != nil && ast.IsFunctionLike(node.Parent) &&
+		ast.GetNameOfDeclaration(node.Parent) == node &&
+		position >= scanner.GetTokenPosOfNode(node, file, false) && position < node.End() {
+		return node.Parent
+	}
+	for node != nil && !ast.IsCallExpression(node) && !ast.IsNewExpression(node) {
+		node = node.Parent
+	}
+	if node == nil || position < scanner.GetTokenPosOfNode(node, file, false) || position >= node.End() {
+		return nil
+	}
+	return node
 }
 
 func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node, inputFileName string, outputJSON bool) int {

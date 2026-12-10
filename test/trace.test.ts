@@ -606,7 +606,7 @@ void test("shows typewake help and the pinned compiler version", () => {
   assert.match(help.stdout, /typewake trace FILE:LINE:COLUMN/);
   assert.match(help.stdout, /flow FILE:LINE:COLUMN\s+Why does this variable have this type/);
   assert.match(help.stdout, /relation FILE:LINE\s+Why didn.t this type match/);
-  assert.match(help.stdout, /call FILE:LINE:COLUMN[^\n]*TS7023 location/);
+  assert.match(help.stdout, /call FILE:LINE\[:COLUMN\][^\n]*TS7023 location/);
   assert.match(help.stdout, /typewake tsc \[options\]\s+Run the bundled TypeScript compiler/);
   const traceHelp = spawnSync(typewake, ["trace", "--help"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(traceHelp.status, 0);
@@ -1622,6 +1622,58 @@ void test("records how the checker merges covariant candidates", (t) => {
   assert.equal(inspect(7).covariantMerge, undefined);
   assert.deepEqual(inspect(13).covariantMerge, { rule: "strict-supertype", result: "Root" });
   assert.deepEqual(inspect(15).covariantMerge, { rule: "same-base-literals", result: "0 | 1" });
+});
+
+void test("call accepts a line and lists usable columns when there is more than one call", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-call-line-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const input = join(dir, "calls.ts");
+  const config = join(dir, "tsconfig.json");
+  const lines = [
+    "declare function id<T>(x: T): T;",
+    "declare function factory(): () => number;",
+    "\t\tconst one = id(1);",
+    'const marker = "🐾"; id(id(2));',
+    "const chained = factory()();",
+    "const none = 0;",
+  ] as const;
+  writeFileSync(config, JSON.stringify({ compilerOptions: { noEmit: true }, files: ["calls.ts"] }));
+  writeFileSync(input, lines.join("\n") + "\n");
+
+  const call = (at: string) =>
+    spawnSync(typewake, ["call", `${input}:${at}`, "--project", config, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+
+  const one = call("3");
+  assert.equal(one.status, 0, one.stderr);
+  const exact = call(`3:${String(lines[2].indexOf("id(") + 1)}`);
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.deepEqual(JSON.parse(one.stdout), JSON.parse(exact.stdout));
+
+  for (const [line, expected] of [
+    [4, ["id(2)", "id(id(2))"]],
+    [5, ["factory()", "factory()()"]],
+  ] as const) {
+    const ambiguous = call(String(line));
+    assert.equal(ambiguous.status, 2, ambiguous.stderr);
+    assert.match(ambiguous.stderr, /multiple calls start on that line/);
+    const choices = [...ambiguous.stderr.matchAll(/:(\d+):(\d+) {2}/g)];
+    assert.equal(choices.length, expected.length, ambiguous.stderr);
+    const selected = choices.map(([, l, c]) => {
+      const run = call(`${l}:${c}`);
+      assert.equal(run.status, 0, run.stderr);
+      return (JSON.parse(run.stdout) as { source: string }).source;
+    });
+    assert.deepEqual(selected.sort(), [...expected].sort());
+  }
+
+  const none = call("6");
+  assert.equal(none.status, 2, none.stderr);
+  assert.match(none.stderr, /no call starts on that line/);
 });
 
 void test("call includes diagnostics on its enclosing function name only", (t) => {
