@@ -395,11 +395,7 @@ func runTypewakeTrace(args []string, command string) int {
 				}
 			}
 		}
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 
 	if overlay != nil {
@@ -797,11 +793,7 @@ func printTypewakeCheckedTrace(file string, line, column int, report typewakePro
 			IsolatedResult     string                      `json:"isolatedResult,omitempty"`
 			EnclosingIsolated  *typewakeIsolatedType       `json:"enclosingIsolated,omitempty"`
 		}{1, typewakeVersion, typewakeCompilerVersion, file, line, column, report.limits, report.diagnostics, result, enclosing}
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 
 	if len(report.limits) == 0 && len(report.diagnostics) == 0 {
@@ -884,6 +876,14 @@ func printTypewakeInstantiationPath(path checker.TypewakeInstantiationPath) {
 	}
 	printGroups(path.Inner)
 	fmt.Printf("    Blocked: %s\n", site(path.Blocked))
+}
+
+func writeTypewakeJSON(out any) int {
+	encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
+	if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
+		return typewakeUsageError(err.Error())
+	}
+	return 0
 }
 
 func typewakeUsageError(message string) int {
@@ -1360,10 +1360,7 @@ func printTypewakeWhy(event checker.TypewakeEvent, why func(uint64) []*ast.Diagn
 			Note            string                           `json:"note,omitempty"`
 			InferCandidates []checker.TypewakeInferCandidate `json:"inferCandidates,omitempty"`
 		}{1, event.Step, event.Kind, event.AlsoTrue, details, note, event.InferCandidates}
-		if err := json.MarshalEncode(jsontext.NewEncoder(os.Stdout, jsontext.AllowInvalidUTF8(true)), out); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 	for _, candidate := range event.InferCandidates {
 		fmt.Printf("  %s = %s; candidate %s from %s\n", candidate.Parameter, candidate.Binding, candidate.Type, candidate.Position)
@@ -1476,11 +1473,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			Diagnostics          []typewakeDiagnostic `json:"diagnostics"`
 			EnclosingDiagnostics []typewakeDiagnostic `json:"enclosingDiagnostics,omitempty"`
 		}{1, file.FileName(), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, callDiagnostics...), enclosingDiagnostics}
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 
 	if fromDeclaration {
@@ -1618,11 +1611,7 @@ func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, line int, outputJSON bool) int {
 	out := c.TypewakeRelationCosts(context.Background(), file, line)
 	if outputJSON {
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 	if len(out.ConstraintChecks)+len(out.CompatibilityChecks) == 0 {
 		if line == 0 {
@@ -1692,11 +1681,7 @@ func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, 
 			Omitted       int                               `json:"omitted"`
 			Unions        []checker.TypewakeUnionComparison `json:"unions,omitempty"`
 		}{1, file.FileName(), line + 1, hits, omitted, unions}
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 	if len(hits) == 0 && len(unions) == 0 {
 		fmt.Printf("No union comparison or cross-pair cache hit recorded on line %d.\n", line+1)
@@ -1777,11 +1762,7 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			Omitted       int                        `json:"omitted"`
 			Diagnostics   []typewakeDiagnostic       `json:"diagnostics"`
 		}{1, file.FileName(), line + 1, int(column) + 1, node.Text(), resolvedType, resolved, steps, omitted, details}
-		encoder := jsontext.NewEncoder(os.Stdout, jsontext.EscapeForJS(true), jsontext.AllowInvalidUTF8(true))
-		if err := json.MarshalEncode(encoder, out, json.Deterministic(true)); err != nil {
-			return typewakeUsageError(err.Error())
-		}
-		return 0
+		return writeTypewakeJSON(out)
 	}
 	if resolvedType != "" {
 		fmt.Printf("%d:%d %s: %s\n", line+1, int(column)+1, node.Text(), resolvedType)
