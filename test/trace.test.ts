@@ -2828,3 +2828,144 @@ void test("relation --cost attributes a deferred type assertion to its full expr
     /^Instantiations:\s+(\d+)$/m.exec(before.stdout)?.[1],
   );
 });
+
+void test("relation --cost rolls up one stock-order project check", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "typewake-project-cost-"));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const project = join(dir, "tsconfig.json");
+  writeFileSync(
+    project,
+    JSON.stringify({
+      compilerOptions: { strict: true, skipLibCheck: true, types: [] },
+      files: ["a.ts", "b.ts", "error.ts"],
+    }),
+  );
+  writeFileSync(
+    join(dir, "shape.ts"),
+    [
+      "export interface Source<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+      "export interface Target<T> { service: { execute<U extends T>(data: U): [U, T] }; }",
+      "type Expand<T> = T extends unknown ? { value: T } : never;",
+      `export type Untracked = Expand<"x" | "y" | "z">;`,
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "a.ts"),
+    [
+      'import type { Source, Target } from "./shape";',
+      "declare const s: Source<string>;",
+      "export const a = s as Target<string>;",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "b.ts"),
+    [
+      'import type { Source, Target } from "./shape";',
+      "declare const s: Source<number>;",
+      "export const b: Target<number> = s;",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "error.ts"),
+    [
+      "// @ts-expect-error intentional",
+      'export const suppressed: number = "allowed";',
+      'export const error: number = "not allowed";',
+    ].join("\n"),
+  );
+
+  const run = spawnSync(typewake, ["relation", "--cost", "--project", project, "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const report = JSON.parse(run.stdout) as {
+    projectCheckInstantiations: number;
+    trackedComparisonInstantiations: number;
+    unattributedInstantiations: number;
+    files: { file: string; ownedInstantiations: number }[];
+    omittedTrackedComparisonInstantiations?: number;
+    next: {
+      at: { file: string; line: number; column: number };
+      ownedInstantiations: number;
+    };
+    diagnostics: string[];
+  };
+  assert.deepEqual(report.files.map((item) => basename(item.file)).sort(), ["a.ts", "b.ts"]);
+  assert.ok(report.files.every((item) => item.ownedInstantiations > 0));
+  assert.equal(
+    report.files.reduce((sum, item) => sum + item.ownedInstantiations, 0) +
+      (report.omittedTrackedComparisonInstantiations ?? 0),
+    report.trackedComparisonInstantiations,
+  );
+  assert.equal(
+    report.trackedComparisonInstantiations + report.unattributedInstantiations,
+    report.projectCheckInstantiations,
+  );
+  assert.ok(report.unattributedInstantiations > 0);
+  assert.throws(() => readFileSync(join(dir, "a.js")), { code: "ENOENT" });
+  assert.ok(report.next.ownedInstantiations > 0);
+  assert.equal(report.next.at.file, report.files[0]?.file);
+  assert.equal(report.next.at.line, 3);
+  assert.ok(report.next.at.column > 1);
+
+  const baseline = spawnSync(
+    stock,
+    [
+      "--project",
+      project,
+      "--noEmit",
+      "--singleThreaded",
+      "--pretty",
+      "false",
+      "--extendedDiagnostics",
+    ],
+    { cwd: dir, encoding: "utf8" },
+  );
+  assert.equal(baseline.status, 1, baseline.stderr);
+  const stockCount = /^Instantiations:\s+(\d+)$/m.exec(baseline.stdout)?.[1];
+  assert.ok(stockCount);
+  assert.equal(report.projectCheckInstantiations, Number(stockCount));
+  assert.equal(report.diagnostics.length, 1);
+  assert.match(report.diagnostics[0] ?? "", /error\.ts\(3,\d+\): error TS2322/);
+  assert.deepEqual(report.diagnostics.join("\n"), baseline.stdout.split(/^Files:/m)[0]?.trimEnd());
+
+  const composite = join(dir, "composite.json");
+  writeFileSync(
+    composite,
+    JSON.stringify({
+      extends: "./tsconfig.json",
+      compilerOptions: {
+        composite: true,
+        incremental: true,
+        tsBuildInfoFile: "./profile.tsbuildinfo",
+      },
+      files: ["shape.ts", "a.ts", "b.ts"],
+    }),
+  );
+  const profile = () =>
+    spawnSync(typewake, ["relation", "--cost", "--project", composite, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+  const fresh = profile();
+  assert.equal(fresh.status, 0, fresh.stderr);
+  assert.doesNotMatch(fresh.stdout, /"diagnostics":/);
+  for (const output of ["a.js", "a.d.ts", "profile.tsbuildinfo"]) {
+    assert.throws(() => readFileSync(join(dir, output)), { code: "ENOENT" });
+  }
+  const buildInfo = join(dir, "profile.tsbuildinfo");
+  writeFileSync(buildInfo, "not a build-info file");
+  const again = profile();
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, fresh.stdout);
+  assert.equal(readFileSync(buildInfo, "utf8"), "not a build-info file");
+
+  const missing = spawnSync(typewake, ["relation", "--cost", "--json"], {
+    cwd: dir,
+    encoding: "utf8",
+  });
+  assert.equal(missing.status, 2);
+});

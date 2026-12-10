@@ -38,6 +38,7 @@ Usage:
   typewake call FILE:LINE[:COLUMN]     Explain a call or follow a TS7023 location.
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake relation FILE[:LINE] --cost  Which type comparisons instantiated the most types?
+  typewake relation --cost --project PATH  Where should I start in this project?
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
   typewake trace FILE:LINE --probe TYPE   Try a type in scope without editing the project
   typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type
@@ -84,6 +85,7 @@ func runTypewakeTrace(args []string, command string) int {
 			fmt.Fprintln(out, "A diagnostic location with a column also works; the check still covers the whole line.")
 			fmt.Fprintln(out, "Example: typewake relation src/index.ts:42")
 			fmt.Fprintln(out, "To find expensive type comparisons, use typewake relation src/index.ts --cost (or src/index.ts:42 to focus on one line).")
+			fmt.Fprintln(out, "To rank triggering files in one cold project check, use typewake relation --cost --project tsconfig.json.")
 		case "trace":
 			fmt.Fprintln(out, "Point at a type reference, or pass a compiler diagnostic location with --check.")
 			fmt.Fprintln(out, "Example: typewake trace src/index.ts:42:18")
@@ -146,7 +148,8 @@ func runTypewakeTrace(args []string, command string) int {
 		}
 		return 2
 	}
-	if flags.NArg() != 1 {
+	projectRelationCost := relationCost && flags.NArg() == 0 && project != ""
+	if flags.NArg() != 1 && !projectRelationCost {
 		flags.Usage()
 		return typewakeUsageError("expected one " + locationSpec)
 	}
@@ -165,6 +168,10 @@ func runTypewakeTrace(args []string, command string) int {
 
 	if probe != "" && (check || interactive) {
 		return typewakeUsageError("--probe cannot be combined with --check or --interactive")
+	}
+
+	if projectRelationCost {
+		return printTypewakeProjectRelationCosts(project, outputJSON)
 	}
 
 	fileName := flags.Arg(0)
@@ -1653,6 +1660,97 @@ func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 	if b.OmittedCandidates != 0 {
 		fmt.Printf("%s  %d more candidates omitted\n", indent, b.OmittedCandidates)
 	}
+}
+
+type typewakeProjectCostReport struct {
+	SchemaVersion                          int                               `json:"schemaVersion"`
+	Project                                string                            `json:"project"`
+	ProjectCheckInstantiations             uint64                            `json:"projectCheckInstantiations"`
+	TrackedComparisonInstantiations        uint64                            `json:"trackedComparisonInstantiations"`
+	UnattributedInstantiations             uint64                            `json:"unattributedInstantiations"`
+	Files                                  []checker.TypewakeProjectCostFile `json:"files"`
+	OmittedFiles                           int                               `json:"omittedFiles,omitempty"`
+	OmittedTrackedComparisonInstantiations uint64                            `json:"omittedTrackedComparisonInstantiations,omitempty"`
+	Next                                   *checker.TypewakeProjectCostSite  `json:"next,omitempty"`
+	Diagnostics                            []string                          `json:"diagnostics,omitempty"`
+}
+
+func printTypewakeProjectRelationCosts(project string, outputJSON bool) int {
+	sys := newSystem()
+	cache := &tsc.ExtendedConfigCache{}
+	config, err := typewakeConfig(sys, cache, "", project)
+	if err != nil {
+		return typewakeUsageError(err.Error())
+	}
+	options := config.CompilerOptions()
+	options.NoEmit = core.TSTrue
+	options.SingleThreaded = core.TSTrue
+	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), sys.FS(), sys.DefaultLibraryPath(), cache, nil)
+	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+
+	ctx := context.Background()
+	out := typewakeProjectCostReport{
+		SchemaVersion: 1, Project: options.ConfigFilePath, Files: []checker.TypewakeProjectCostFile{},
+	}
+	// Use the same diagnostic pipeline as a cold tsc --noEmit check. Opening
+	// the sole checker here (inside the semantic phase) leaves the compiler's
+	// file order, directive handling, and earlier diagnostics intact.
+	messages := compiler.GetDiagnosticsOfAnyProgram(ctx, program, nil, false, program.GetBindDiagnostics,
+		func(ctx context.Context, file *ast.SourceFile) (diagnostics []*ast.Diagnostic) {
+			c, done := program.GetTypeChecker(ctx)
+			defer done()
+			out.Files, out.Next = c.TypewakeProjectRelationCosts(func() {
+				diagnostics = program.GetSemanticDiagnostics(ctx, file)
+			})
+			return diagnostics
+		})
+	// Stock --noEmit still runs the emit epilogue, including resolver setup.
+	if !options.ListFilesOnly.IsTrue() {
+		if result := program.Emit(ctx, compiler.EmitOptions{}); result != nil {
+			messages = append(messages, result.Diagnostics...)
+		}
+	}
+	out.ProjectCheckInstantiations = uint64(program.InstantiationCount())
+	const limit = 8
+	for i, file := range out.Files {
+		out.TrackedComparisonInstantiations += file.OwnedInstantiations
+		if i >= limit {
+			out.OmittedTrackedComparisonInstantiations += file.OwnedInstantiations
+		}
+	}
+	out.OmittedFiles = max(0, len(out.Files)-limit)
+	out.Files = out.Files[:min(limit, len(out.Files))]
+	if out.TrackedComparisonInstantiations > out.ProjectCheckInstantiations {
+		return typewakeUsageError("project instantiation counter overflowed")
+	}
+	out.UnattributedInstantiations = out.ProjectCheckInstantiations - out.TrackedComparisonInstantiations
+
+	var message strings.Builder
+	report := tsc.CreateDiagnosticReporter(sys, &message, config.Locale(), &core.CompilerOptions{Pretty: core.TSFalse})
+	for _, d := range compiler.SortAndDeduplicateDiagnostics(messages) {
+		report(d)
+		out.Diagnostics = append(out.Diagnostics, strings.TrimRight(message.String(), "\r\n"))
+		message.Reset()
+	}
+	if outputJSON {
+		return writeTypewakeJSON(out)
+	}
+	for _, d := range out.Diagnostics {
+		fmt.Fprintln(os.Stderr, d)
+	}
+	fmt.Printf("Project check: %d instantiations; %d attributed to tracked comparisons; %d unattributed.\n", out.ProjectCheckInstantiations, out.TrackedComparisonInstantiations, out.UnattributedInstantiations)
+	if len(out.Files) != 0 {
+		fmt.Println("Triggering files, ranked by tracked comparison instantiations:")
+		for _, file := range out.Files {
+			fmt.Printf("  %d  %s\n", file.OwnedInstantiations, file.File)
+		}
+		if out.OmittedFiles != 0 {
+			fmt.Printf("  %d more files (%d tracked instantiations).\n", out.OmittedFiles, out.OmittedTrackedComparisonInstantiations)
+		}
+		at := out.Next.At
+		fmt.Printf("Start here: %s:%d:%d (ends at %d:%d; %d tracked instantiations in this comparison).\n", at.File, at.Line, at.Column, at.EndLine, at.EndColumn, out.Next.OwnedInstantiations)
+	}
+	return 0
 }
 
 func printTypewakeRelationCosts(c *checker.Checker, file *ast.SourceFile, line int, outputJSON bool) int {
