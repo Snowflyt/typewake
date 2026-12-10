@@ -431,7 +431,7 @@ func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsopti
 		return nil, fmt.Errorf("--probe needs a TypeScript file")
 	}
 	at := int(file.ECMALineMap()[line])
-	container, index, err := typewakeProbeGap(file, at)
+	container, err := typewakeProbeGap(file, at)
 	if err != nil {
 		return nil, err
 	}
@@ -501,22 +501,6 @@ func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsopti
 		return nil, fmt.Errorf("could not insert the probe without changing the surrounding syntax")
 	}
 
-	// Confirm the same statements still surround the added alias. A successful
-	// parse alone is not enough: e.g. an unbraced if could absorb it as its body.
-	before, after := container.Statements(), alias.Parent.Statements()
-	if len(after) != len(before)+1 || after[index] != alias {
-		return nil, fmt.Errorf("the probe changed the surrounding statement list")
-	}
-	for i, stmt := range before {
-		j, offset := i, 0
-		if i >= index {
-			j, offset = i+1, len(inserted)
-		}
-		if after[j].Kind != stmt.Kind || after[j].End() != stmt.End()+offset ||
-			scanner.GetTokenPosOfNode(after[j], copy, false) != scanner.GetTokenPosOfNode(stmt, file, false)+offset {
-			return nil, fmt.Errorf("the probe changed the surrounding statement list")
-		}
-	}
 	probe.node = alias.Type().AsParenthesizedTypeNode().Type
 	if probe.node == nil || probe.node.Kind != operand.Kind {
 		return nil, fmt.Errorf("could not parse the type in this scope")
@@ -524,7 +508,7 @@ func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsopti
 	return probe, nil
 }
 
-func typewakeProbeGap(file *ast.SourceFile, at int) (*ast.Node, int, error) {
+func typewakeProbeGap(file *ast.SourceFile, at int) (*ast.Node, error) {
 	text := file.Text()
 	start := scanner.SkipTrivia(text, at)
 	token := astnav.GetTouchingToken(file, start)
@@ -548,36 +532,35 @@ func typewakeProbeGap(file *ast.SourceFile, at int) (*ast.Node, int, error) {
 		}
 	}
 	if container == nil || at < gapStart || at == 0 && scanner.GetShebang(text) != "" {
-		return nil, 0, fmt.Errorf("put --probe at the start of a statement in a block or before a closing brace")
+		return nil, fmt.Errorf("put --probe at the start of a statement in a block or before a closing brace")
 	}
 	for _, pragma := range file.Pragmas {
 		if at < pragma.End() {
-			return nil, 0, fmt.Errorf("put --probe after the file's compiler directives")
+			return nil, fmt.Errorf("put --probe after the file's compiler directives")
 		}
 	}
 	for _, directive := range file.CommentDirectives {
 		if directive.Loc.Pos() >= gapStart && directive.Loc.Pos() < at {
-			return nil, 0, fmt.Errorf("put --probe before the comment directive, not between it and its statement")
+			return nil, fmt.Errorf("put --probe before the comment directive, not between it and its statement")
 		}
 	}
 
-	stmts := container.Statements()
-	index := len(stmts)
 	if before != nil {
-		index = slices.Index(stmts, before)
 		for _, doc := range before.JSDoc(file) {
 			if scanner.GetTokenPosOfNode(doc, file, false) < at {
-				return nil, 0, fmt.Errorf("put --probe before the documentation comment, not between it and its statement")
+				return nil, fmt.Errorf("put --probe before the documentation comment, not between it and its statement")
 			}
 		}
 		// A new declaration would end a script or function's directive prologue.
 		prologue := container.Kind == ast.KindSourceFile ||
 			container.Kind == ast.KindBlock && container.Parent != nil && ast.IsFunctionLike(container.Parent)
+		stmts := container.Statements()
+		index := slices.Index(stmts, before)
 		if prologue && slices.IndexFunc(stmts[:index+1], func(stmt *ast.Node) bool { return !ast.IsPrologueDirective(stmt) }) < 0 {
-			return nil, 0, fmt.Errorf("put --probe after the leading string directives")
+			return nil, fmt.Errorf("put --probe after the leading string directives")
 		}
 	}
-	return container, index, nil
+	return container, nil
 }
 
 func (p *typewakeProbe) diagnostics(diagnostics []*ast.Diagnostic) error {
