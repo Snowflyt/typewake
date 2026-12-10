@@ -2676,3 +2676,25 @@ void test("relation --cost attributes ordinary assignment checks to compared mem
   assert.ok(count);
   assert.equal(/^Instantiations:\s+(\d+)$/m.exec(after.stdout)?.[1], count);
 });
+
+void test("README examples work from the repository root", () => {
+  const route = spawnSync(typewake, ["trace", "examples/route.ts:5:15"], { encoding: "utf8" });
+  assert.equal(route.status, 0, route.stderr);
+  assert.match(route.stdout, /^RouteParams<[^\n]+ → "orgId"$/m);
+  assert.match(route.stdout, /"user\/:userId" extends .+ → false → never/);
+
+  const probe = spawnSync(
+    typewake,
+    ["trace", "examples/route.ts:5", "--probe", 'RouteParams<"/org/:orgId/user/:userId/">'],
+    { encoding: "utf8" },
+  );
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.match(probe.stdout, / → "orgId" \| "userId"/);
+
+  const cost = spawnSync(typewake, ["relation", "examples/compare.ts:10", "--cost"], {
+    encoding: "utf8",
+  });
+  assert.equal(cost.status, 0, cost.stderr);
+  assert.match(cost.stdout, /Source<string> → Target<string> \(accepted\)/);
+  assert.match(cost.stdout, /Example comparison path: service → execute/);
+});
