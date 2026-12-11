@@ -1536,6 +1536,23 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 	} else {
 		fmt.Println(source)
 	}
+
+	if selected := call.SelectedOverload; selected != nil {
+		check := "subtype"
+		if selected.Relation == "assignable" {
+			check = "assignability"
+		}
+		if selected.File != "" {
+			name := selected.File
+			if name == file.FileName() {
+				name = inputFileName
+			}
+			fmt.Printf("  selected overload (%s check) at %s:%d:%d\n    signature: %s\n", check, name, selected.Line, selected.Column, selected.Signature)
+		} else {
+			fmt.Printf("  selected overload (%s check): %s\n", check, selected.Signature)
+		}
+	}
+
 	type mismatch struct {
 		line, column, index int
 		actual, expected    string
@@ -1574,21 +1591,6 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		fmt.Printf("  return type: %s\n", call.ReturnType)
 	default:
 		fmt.Printf("  call returns: %s\n", call.ReturnType)
-	}
-	if selected := call.SelectedOverload; selected != nil {
-		check := "subtype"
-		if selected.Relation == "assignable" {
-			check = "assignability"
-		}
-		fmt.Printf("  selected overload (%s check): %s", check, selected.Signature)
-		if selected.File != "" {
-			name := selected.File
-			if name == file.FileName() {
-				name = inputFileName
-			}
-			fmt.Printf(" at %s:%d:%d", name, selected.Line, selected.Column)
-		}
-		fmt.Println()
 	}
 	if call.EnclosingReturn != "" {
 		fmt.Printf("  enclosing function returns: %s\n", call.EnclosingReturn)

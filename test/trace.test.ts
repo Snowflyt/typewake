@@ -2306,7 +2306,7 @@ choose({})
     const check = relation === "assignable" ? "assignability" : relation;
     assert.ok(
       display.stdout.includes(
-        `selected overload (${check} check): ${signature} at select.ts:${String(declaration)}:1`,
+        `\n  selected overload (${check} check) at select.ts:${String(declaration)}:1\n    signature: ${signature}\n`,
       ),
       display.stdout,
     );
