@@ -54,13 +54,14 @@ type RouteParams<T extends string> = T extends `${string}:${infer Name}/${infer 
 
 ## What else can I inspect?
 
-| Question                                                         | Command                               |
-| ---------------------------------------------------------------- | ------------------------------------- |
-| Which conditional type branches ran?                             | `typewake trace file.ts:line:column`  |
-| What did a generic call infer, or why did it reject an argument? | `typewake call file.ts:line[:column]` |
-| Where did a narrowed variable type come from?                    | `typewake flow file.ts:line:column`   |
-| Which union members did an assignment get compared against?      | `typewake relation file.ts:line`      |
-| Which comparisons instantiated the most types?                   | `typewake relation file.ts --cost`    |
+| Question                                                         | Command                                     |
+| ---------------------------------------------------------------- | ------------------------------------------- |
+| Which conditional type branches ran?                             | `typewake trace file.ts:line:column`        |
+| What did a generic call infer, or why did it reject an argument? | `typewake call file.ts:line[:column]`       |
+| Where did a narrowed variable type come from?                    | `typewake flow file.ts:line:column`         |
+| Which union members did an assignment get compared against?      | `typewake relation file.ts:line`            |
+| Which comparisons instantiated the most types?                   | `typewake relation file.ts --cost`          |
+| Where did the project instantiate the most types?                | `typewake hotspots --project tsconfig.json` |
 
 For example, run `./dist/typewake relation examples/compare.ts:10 --cost`. The assignment succeeds, but most of its comparison work happens inside `service.execute`. The numbers are instantiations attributed to comparisons, not elapsed time or a complete profile of the file.
 

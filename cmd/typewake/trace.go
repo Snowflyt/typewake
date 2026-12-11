@@ -39,6 +39,7 @@ Usage:
   typewake relation FILE:LINE         Why didn't this type match a union member?
   typewake relation FILE[:LINE] --cost  Which type comparisons instantiated the most types?
   typewake relation --cost --project PATH  Where should I start in this project?
+  typewake hotspots --project PATH    Rank source spans by work in one cold check.
   typewake trace FILE:LINE:COLUMN     How did this conditional type evaluate?
   typewake trace FILE:LINE --probe TYPE   Try a type in scope without editing the project
   typewake trace FILE:LINE:COLUMN --check  Compare the project error with the isolated type

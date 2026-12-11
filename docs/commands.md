@@ -95,3 +95,22 @@ For a nested-depth or local-budget limit, `instantiationPath` shows the active s
 Named union results include their members in the trace and in checked inspection. Checked inspection exits 0 when it completes, even when it finds a project error. Use `typewake tsc --noEmit` for the compiler's exit status. Omit `--check` to trace the isolated evaluation.
 
 The trace shows conditional checks that run during this evaluation. It also shows intersections that collapse to `never` during instantiation when the trace observed a single source expression for that intersection. Use `--find never` to locate these steps. Cached or lazy types may have a result with no events. JSON includes deferred checks and raw inference slots, including possible fallbacks on false branches; the terminal summary skips deferred checks and only displays successful slots.
+
+## Project hotspots
+
+```sh
+typewake hotspots --project tsconfig.json
+```
+
+Runs one cold semantic check and ranks up to eight source spans by the
+instantiations they own. A span's **self** count excludes work already counted
+by its measured children. Its **total** includes that work. The project total
+also includes any instantiations outside measured spans.
+
+When nested calls share a starting coordinate, pass the printed `call at`
+location to `typewake call` to open the ranked call.
+
+A highlighted span is where the compiler did the work in this run. Changing
+check order can move the cost between spans. Compare project totals with the
+same configuration when testing a change. The command enables semantic checking
+even with `noCheck` and does not read or write incremental build state.
