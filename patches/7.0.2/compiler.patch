@@ -49,13 +49,15 @@ diff --git a/binder.go b/binder.go
  	b.bind(stmt.Expression)
  	b.addAntecedent(preLoopLabel, b.currentFlow)
 diff --git a/checker.go b/checker.go
-index b639d48..eccfac8 100644
 --- a/checker.go
 +++ b/checker.go
-@@ -578,6 +578,14 @@ type Host interface {
+@@ -578,6 +578,17 @@
  var nextCheckerID atomic.Uint32
  
  type Checker struct {
++	costCapture                                 bool
++	costScope                                   *costFrame
++	costSites                                   map[costSite]costCounts
 +	TypewakeLimit                               func(*ast.Diagnostic, string, uint32, []*ast.Node, func() TypewakeInstantiationPath)
 +	typewakeLimitBranches                       []*ast.Node
 +	typewakeInstantiationFrames                 *[100]typewakeInstantiationFrame
@@ -67,7 +69,31 @@ index b639d48..eccfac8 100644
  	id                                          uint32
  	program                                     Program
  	compilerOptions                             *core.CompilerOptions
-@@ -5875,6 +5883,9 @@ func (c *Checker) checkVariableLikeDeclaration(node *ast.Node) {
+@@ -2227,6 +2238,11 @@
+ }
+ 
+ func (c *Checker) checkSourceElement(node *ast.Node) bool {
++	if c.costCapture && (node != nil) {
++		var frame costFrame
++		c.startCost(&frame)
++		defer c.finishCost(&frame, node, "source")
++	}
+ 	if node != nil {
+ 		saveCurrentNode := c.currentNode
+ 		saveWithinUnreachableCode := c.withinUnreachableCode
+@@ -2489,6 +2505,11 @@
+ }
+ 
+ func (c *Checker) checkDeferredNode(node *ast.Node) {
++	if c.costCapture && (node != nil) {
++		var frame costFrame
++		c.startCost(&frame)
++		defer c.finishCost(&frame, node, "deferred")
++	}
+ 	if tr := c.tracer; tr != nil {
+ 		defer tr.Push(tracing.PhaseCheck, "checkDeferredNode", map[string]any{"kind": node.Kind, "pos": node.Pos(), "end": node.End(), "path": ast.GetSourceFileOfNode(node).FileName()}, false)()
+ 	}
+@@ -5875,6 +5896,9 @@
  		// Don't validate for-in initializer as it is already an error
  		if initializer != nil && !ast.IsForInStatement(node.Parent.Parent) {
  			initializerType := c.checkExpressionCached(initializer)
@@ -77,7 +103,19 @@ index b639d48..eccfac8 100644
  			c.checkTypeAssignableToAndOptionallyElaborate(initializerType, t, node, initializer, nil /*headMessage*/, nil)
  			blockScopeKind := c.getCombinedNodeFlagsCached(node) & ast.NodeFlagsBlockScoped
  			if blockScopeKind == ast.NodeFlagsAwaitUsing {
-@@ -7625,7 +7636,7 @@ func (c *Checker) instantiateTypeWithSingleGenericCallSignature(node *ast.Node,
+@@ -7532,6 +7556,11 @@
+ }
+ 
+ func (c *Checker) checkExpressionEx(node *ast.Node, checkMode CheckMode) *Type {
++	if c.costCapture && (node.Kind == ast.KindCallExpression || node.Kind == ast.KindNewExpression || node.Kind == ast.KindTaggedTemplateExpression) {
++		var frame costFrame
++		c.startCost(&frame)
++		defer c.finishCost(&frame, node, "call")
++	}
+ 	if tr := c.tracer; tr != nil {
+ 		defer tr.Push(tracing.PhaseCheck, "checkExpression", map[string]any{"kind": node.Kind, "pos": node.Pos(), "end": node.End(), "path": ast.GetSourceFileOfNode(node).FileName()}, false)()
+ 	}
+@@ -7625,7 +7654,7 @@
  		if core.Some(inferences, hasInferenceCandidates) {
  			// We have inference candidates, indicating that one or more type parameters are referenced
  			// in the parameter types of the contextual signature. Now also infer from the return type.
@@ -86,7 +124,7 @@ index b639d48..eccfac8 100644
  				c.inferTypes(inferences, source, target, InferencePriorityNone, false)
  			})
  			// If the type parameters for which we produced candidates do not have any inferences yet,
-@@ -8896,11 +8907,17 @@ func (c *Checker) resolveCall(node *ast.Node, signatures []*Signature, candidate
+@@ -8896,11 +8925,17 @@
  	// is just important for choosing the best signature. So in the case where there is only one
  	// signature, the subtype pass is useless. So skipping it is an optimization.
  	var result *Signature
@@ -106,7 +144,7 @@ index b639d48..eccfac8 100644
  	}
  	if result != nil {
  		return result
-@@ -9039,6 +9056,9 @@ func (c *Checker) chooseOverload(s *CallState, relation *Relation) *Signature {
+@@ -9039,6 +9074,9 @@
  				inferredTypeParameters = inferenceContext.inferredTypeParameters
  			}
  			checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferredTypeParameters)
@@ -116,7 +154,7 @@ index b639d48..eccfac8 100644
  			// If the original signature has a generic rest type, instantiation may produce a
  			// signature with different arity and we need to perform another arity check.
  			if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9061,6 +9081,9 @@ func (c *Checker) chooseOverload(s *CallState, relation *Relation) *Signature {
+@@ -9061,6 +9099,9 @@
  			if inferenceContext != nil {
  				typeArgumentTypes := c.inferTypeArguments(s.node, candidate, s.args, s.argCheckMode, inferenceContext)
  				checkCandidate = c.getSignatureInstantiation(candidate, typeArgumentTypes, ast.IsInJSFile(candidate.declaration), inferenceContext.inferredTypeParameters)
@@ -126,7 +164,7 @@ index b639d48..eccfac8 100644
  				// If the original signature has a generic rest type, instantiation may produce a
  				// signature with different arity and we need to perform another arity check.
  				if c.getNonArrayRestType(candidate) != nil && !c.hasCorrectArity(s.node, s.args, checkCandidate, s.signatureHelpTrailingComma) {
-@@ -9277,6 +9300,17 @@ func (c *Checker) isSignatureApplicable(node *ast.Node, args []*ast.Node, signat
+@@ -9277,6 +9318,17 @@
  			effectiveCheckArgumentNode := c.getEffectiveCheckNode(arg)
  			if !c.checkTypeRelatedToAndOptionallyElaborate(checkArgType, paramType, relation, core.IfElse(reportErrors, effectiveCheckArgumentNode, nil), effectiveCheckArgumentNode, headMessage, diagnosticOutput) {
  				c.maybeAddMissingAwaitInfo(arg, checkArgType, paramType, relation, reportErrors, diagnosticOutput)
@@ -144,7 +182,7 @@ index b639d48..eccfac8 100644
  				return false
  			}
  		}
-@@ -9364,6 +9398,11 @@ func (c *Checker) getEffectiveCheckNode(argument *ast.Node) *ast.Node {
+@@ -9364,6 +9416,11 @@
  }
  
  func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args []*ast.Node, checkMode CheckMode, context *InferenceContext) []*Type {
@@ -156,7 +194,7 @@ index b639d48..eccfac8 100644
  	if ast.IsJsxOpeningLikeElement(node) {
  		return c.inferJsxTypeArguments(node, signature, checkMode, context)
  	}
-@@ -9409,6 +9448,9 @@ func (c *Checker) inferTypeArguments(node *ast.Node, signature *Signature, args
+@@ -9409,6 +9466,9 @@
  					} else {
  						inferenceSourceType = instantiatedType
  					}
@@ -166,7 +204,7 @@ index b639d48..eccfac8 100644
  					// Inferences made from return types have lower priority than all other inferences.
  					c.inferTypes(context.inferences, inferenceSourceType, inferenceTargetType, InferencePriorityReturnType, false)
  				}
-@@ -10911,7 +10953,11 @@ func (c *Checker) checkConditionalExpression(node *ast.Node, checkMode CheckMode
+@@ -10911,7 +10971,11 @@
  	c.checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType(cond.Condition, t, cond.WhenTrue)
  	type1 := c.checkExpressionEx(cond.WhenTrue, checkMode)
  	type2 := c.checkExpressionEx(cond.WhenFalse, checkMode)
@@ -179,7 +217,7 @@ index b639d48..eccfac8 100644
  }
  
  func (c *Checker) checkTruthinessExpression(node *ast.Node, checkMode CheckMode) *Type {
-@@ -12280,7 +12326,7 @@ func (c *Checker) checkAssertionDeferred(node *ast.Node) {
+@@ -12280,7 +12344,7 @@
  	targetType := c.getTypeFromTypeNode(typeNode)
  	if !c.isErrorType(targetType) {
  		widenedType := c.getWidenedType(exprType)
@@ -188,7 +226,7 @@ index b639d48..eccfac8 100644
  			errNode := node
  			if typeNode.Flags&ast.NodeFlagsReparsed != 0 {
  				errNode = typeNode
-@@ -19393,7 +19439,7 @@ func (c *Checker) instantiateSignatureInContextOf(signature *Signature, contextu
+@@ -19393,7 +19457,7 @@
  		c.inferTypes(context.inferences, source, target, InferencePriorityNone, false)
  	})
  	if inferenceContext == nil {
@@ -197,7 +235,7 @@ index b639d48..eccfac8 100644
  			c.inferTypes(context.inferences, source, target, InferencePriorityReturnType, false)
  		})
  	}
-@@ -19908,6 +19954,9 @@ func (c *Checker) getReturnTypeOfSignature(sig *Signature) *Type {
+@@ -19908,6 +19972,9 @@
  		return sig.resolvedReturnType
  	}
  	if !c.pushTypeResolution(sig, TypeSystemPropertyNameResolvedReturnType) {
@@ -207,7 +245,7 @@ index b639d48..eccfac8 100644
  		return c.errorType
  	}
  	var t *Type
-@@ -22020,7 +22069,7 @@ func (c *Checker) instantiateTypeWithAlias(t *Type, m *TypeMapper, alias *TypeAl
+@@ -22020,7 +22087,7 @@
  		if tr := c.tracer; tr != nil {
  			tr.Instant(tracing.PhaseCheckTypes, "instantiateType_DepthLimit", map[string]any{"typeId": t.id, "instantiationDepth": c.instantiationDepth, "instantiationCount": c.instantiationCount})
  		}
@@ -216,7 +254,7 @@ index b639d48..eccfac8 100644
  		return c.errorType
  	}
  	index := c.findActiveMapper(m)
-@@ -22038,6 +22087,12 @@ func (c *Checker) instantiateTypeWithAlias(t *Type, m *TypeMapper, alias *TypeAl
+@@ -22038,6 +22105,12 @@
  	c.TotalInstantiationCount++
  	c.instantiationCount++
  	c.instantiationDepth++
@@ -229,7 +267,7 @@ index b639d48..eccfac8 100644
  	result := c.instantiateTypeWorker(t, m, alias)
  	if index == -1 {
  		c.popActiveMapper()
-@@ -22161,7 +22216,11 @@ func (c *Checker) instantiateTypeWorker(t *Type, m *TypeMapper, alias *TypeAlias
+@@ -22161,7 +22234,11 @@
  			alias = c.instantiateTypeAlias(t.alias, m)
  		}
  		if source.flags&TypeFlagsIntersection != 0 {
@@ -242,7 +280,7 @@ index b639d48..eccfac8 100644
  		}
  		return c.getUnionTypeEx(newTypes, UnionReductionLiteral, alias, nil /*origin*/)
  	case flags&TypeFlagsIndex != 0:
-@@ -24141,6 +24200,9 @@ func (c *Checker) getTypeFromIntersectionTypeNode(node *ast.Node) *Type {
+@@ -24141,6 +24218,9 @@
  		}
  		links.resolvedType = c.getIntersectionTypeEx(types, core.IfElse(noSupertypeReduction, IntersectionFlagsNoSupertypeReduction, 0), alias)
  	}
@@ -252,7 +290,7 @@ index b639d48..eccfac8 100644
  	return links.resolvedType
  }
  
-@@ -24209,14 +24271,23 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24209,14 +24289,23 @@
  	var result *Type
  	var extraTypes []*Type
  	tailCount := 0
@@ -277,7 +315,7 @@ index b639d48..eccfac8 100644
  			return c.errorType
  		}
  		checkType := c.instantiateType(c.getActualTypeVariable(root.checkType), mapper)
-@@ -24235,6 +24306,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24235,6 +24324,7 @@
  		checkTuples := c.isSimpleTupleType(checkTypeNode) && c.isSimpleTupleType(extendsTypeNode) && len(checkTypeNode.Elements()) == len(extendsTypeNode.Elements())
  		checkTypeDeferred := c.isDeferredType(checkType, checkTuples)
  		var combinedMapper *TypeMapper
@@ -285,7 +323,7 @@ index b639d48..eccfac8 100644
  		if len(root.inferTypeParameters) != 0 {
  			// When we're looking at making an inference for an infer type, when we get its constraint, it'll automagically be
  			// instantiated with the context, so it doesn't need the mapper for the inference context - however the constraint
-@@ -24251,6 +24323,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24251,6 +24341,7 @@
  			//    * The original `mapper` used to create this conditional
  			//    * The mapper that maps the infer type parameter to its inference result (`context.mapper`)
  			context := c.newInferenceContext(root.inferTypeParameters, nil /*signature*/, InferenceFlagsNone, nil)
@@ -293,7 +331,7 @@ index b639d48..eccfac8 100644
  			if mapper != nil {
  				context.nonFixingMapper = c.combineTypeMappers(context.nonFixingMapper, mapper)
  			}
-@@ -24258,7 +24331,10 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24258,7 +24349,10 @@
  				// We don't want inferences from constraints as they may cause us to eagerly resolve the
  				// conditional type instead of deferring resolution. Also, we always want strict function
  				// types rules (i.e. proper contravariance) for inferences.
@@ -305,7 +343,7 @@ index b639d48..eccfac8 100644
  			}
  			// It's possible for 'infer T' type parameters to be given uninstantiated constraints when the
  			// those type parameters are used in type references (see getInferredTypeParameterConstraint). For
-@@ -24282,7 +24358,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24282,7 +24376,7 @@
  			// types with type parameters mapped to the wildcard type, the most permissive instantiations
  			// possible (the wildcard type is assignable to and from all types). If those are not related,
  			// then no instantiations will be and we can just return the false branch type.
@@ -314,7 +352,7 @@ index b639d48..eccfac8 100644
  				// Return union of trueType and falseType for 'any' since it matches anything. Furthermore, for a
  				// distributive conditional type applied to the constraint of a type variable, include trueType if
  				// there are possible values of the check type that are also possible values of the extends type.
-@@ -24291,15 +24367,19 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24291,15 +24385,19 @@
  				if checkType.flags&TypeFlagsAny != 0 || forConstraint && inferredExtendsType.flags&TypeFlagsNever == 0 && someType(c.getPermissiveInstantiation(inferredExtendsType), func(t *Type) bool {
  					return c.isTypeAssignableTo(t, c.getPermissiveInstantiation(checkType))
  				}) {
@@ -334,7 +372,7 @@ index b639d48..eccfac8 100644
  						continue
  					}
  					if newRoot, newRootMapper := c.getTailRecursionRoot(falseType, mapper); newRoot != nil {
-@@ -24309,10 +24389,11 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24309,10 +24407,11 @@
  						if newRoot.alias != nil {
  							tailCount++
  						}
@@ -347,7 +385,7 @@ index b639d48..eccfac8 100644
  				break
  			}
  			// Return trueType for a definitely true extends check. We check instantiations of the two
-@@ -24321,6 +24402,7 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24321,6 +24420,7 @@
  			//   type Foo<T extends { x: any }> = T extends { x: string } ? string : number
  			// doesn't immediately resolve to 'string' instead of being deferred.
  			if inferredExtendsType.flags&TypeFlagsAnyOrUnknown != 0 || c.isTypeAssignableTo(c.getRestrictiveInstantiation(checkType), c.getRestrictiveInstantiation(inferredExtendsType)) {
@@ -355,7 +393,7 @@ index b639d48..eccfac8 100644
  				trueType := c.getTypeFromTypeNode(root.node.TrueType)
  				trueMapper := core.OrElse(combinedMapper, mapper)
  				if newRoot, newRootMapper := c.getTailRecursionRoot(trueType, trueMapper); newRoot != nil {
-@@ -24330,13 +24412,15 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24330,13 +24430,15 @@
  					if newRoot.alias != nil {
  						tailCount++
  					}
@@ -372,7 +410,7 @@ index b639d48..eccfac8 100644
  		result = c.newConditionalType(root, mapper, combinedMapper)
  		if alias != nil {
  			result.alias = alias
-@@ -24346,8 +24430,9 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper,
+@@ -24346,8 +24448,9 @@
  		break
  	}
  	if extraTypes != nil {
@@ -737,7 +775,7 @@ diff --git a/inference.go b/inference.go
 diff --git a/main.go b/main.go
 --- a/main.go
 +++ b/main.go
-@@ -2,6 +2,7 @@ package main
+@@ -2,6 +2,7 @@
  
  import (
  	"context"
@@ -745,7 +783,7 @@ diff --git a/main.go b/main.go
  	"os"
  	"os/signal"
  	"syscall"
-@@ -17,13 +18,29 @@ func main() {
+@@ -17,13 +18,31 @@
  func runMain() int {
  	core.ApplyDebugStackLimit()
  	args := os.Args[1:]
@@ -773,6 +811,8 @@ diff --git a/main.go b/main.go
 +		return runTypewakeTrace(args[1:], "call")
 +	case "flow":
 +		return runTypewakeTrace(args[1:], "flow")
++	case "hotspots":
++		return runTypewakeHotspots(args[1:])
 +	case "relation":
 +		return runTypewakeTrace(args[1:], "relation")
 +	case "tsc":
