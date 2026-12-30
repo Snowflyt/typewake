@@ -13,18 +13,18 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/astnav"
-	"github.com/microsoft/typescript-go/internal/checker"
-	"github.com/microsoft/typescript-go/internal/compiler"
-	"github.com/microsoft/typescript-go/internal/core"
-	"github.com/microsoft/typescript-go/internal/execute/tsc"
-	"github.com/microsoft/typescript-go/internal/locale"
-	"github.com/microsoft/typescript-go/internal/parser"
-	"github.com/microsoft/typescript-go/internal/scanner"
-	"github.com/microsoft/typescript-go/internal/tsoptions"
-	"github.com/microsoft/typescript-go/internal/tspath"
-	"github.com/microsoft/typescript-go/internal/vfs/wrapvfs"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/astnav"
+	"github.com/microsoft/TypeScript/tsc/internal/checker"
+	"github.com/microsoft/TypeScript/tsc/internal/compiler"
+	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/execute/tsc"
+	"github.com/microsoft/TypeScript/tsc/internal/locale"
+	"github.com/microsoft/TypeScript/tsc/internal/parser"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
+	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/wrapvfs"
 )
 
 var typewakeVersion = "dev"
@@ -205,18 +205,19 @@ func runTypewakeTrace(args []string, command string) int {
 
 	sys := newSystem()
 	inputFileName := fileName
-	fileName = tspath.GetNormalizedAbsolutePath(fileName, sys.GetCurrentDirectory())
+	path := tspath.ToRootedFilePath(fileName, sys.GetCurrentDirectory())
 	cache := &tsc.ExtendedConfigCache{}
-	config, err := typewakeConfig(sys, cache, fileName, project)
+	config, err := typewakeConfig(sys, cache, path, project)
 	if err != nil {
 		return typewakeUsageError(err.Error())
 	}
 
-	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), sys.FS(), sys.DefaultLibraryPath(), cache, nil)
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
-	file := program.GetSourceFile(fileName)
+	host := compiler.NewCachedFSCompilerHost(sys.FS(), sys.DefaultLibraryPath(), cache, nil, nil)
+	// NewProgram only fails when its context is cancelled.
+	program, _ := compiler.NewProgram(context.Background(), compiler.ProgramOptions{Config: config, Host: host})
+	file := program.GetSourceFile(path)
 	if file == nil {
-		return typewakeUsageError("file is not part of the TypeScript project: " + fileName)
+		return typewakeUsageError("file is not part of the TypeScript project: " + string(path))
 	}
 
 	if relationCost {
@@ -307,13 +308,13 @@ func runTypewakeTrace(args []string, command string) int {
 	}
 	if check {
 		// Do not warm project-order caches with a single-reference type query.
-		checked := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+		checked, _ := compiler.NewProgram(context.Background(), compiler.ProgramOptions{Config: config, Host: host})
 		start := position
 		if ref != nil {
 			node = ref
 			start = scanner.GetTokenPosOfNode(ref, file, false)
 		}
-		report := typewakeCheckLocation(checked, checked.GetSourceFile(fileName), position, ref)
+		report := typewakeCheckLocation(checked, checked.GetSourceFile(path), position, ref)
 		result := ""
 		var enclosing *typewakeIsolatedType
 		if node != nil && (ast.IsExpression(node) || ast.IsTypeNode(node)) {
@@ -336,7 +337,7 @@ func runTypewakeTrace(args []string, command string) int {
 			}
 		}
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, start)
-		return printTypewakeCheckedTrace(file.FileName(), line+1, int(col)+1, report, result, enclosing, outputJSON)
+		return printTypewakeCheckedTrace(string(file.FileName()), line+1, int(col)+1, report, result, enclosing, outputJSON)
 	}
 	if overlay != nil {
 		node = overlay.node
@@ -362,7 +363,7 @@ func runTypewakeTrace(args []string, command string) int {
 	// Printing can resolve lazy members. Do it only after trace capture has ended.
 	var result string
 	aliasSymbol := t.Alias().Symbol()
-	syntheticAlias := overlay != nil && aliasSymbol != nil && aliasSymbol.Name == overlay.name
+	syntheticAlias := overlay != nil && aliasSymbol != nil && aliasSymbol.Name() == overlay.name
 	const typeFormat = checker.TypeFormatFlagsAllowUniqueESSymbolType | checker.TypeFormatFlagsUseAliasDefinedOutsideCurrentScope
 	if syntheticAlias {
 		result = c.TypeToStringEx(t, nil, typeFormat|checker.TypeFormatFlagsInTypeAlias, nil)
@@ -408,7 +409,7 @@ func runTypewakeTrace(args []string, command string) int {
 			Omitted           int                     `json:"omitted"`
 		}{
 			SchemaVersion: 1, TypewakeVersion: typewakeVersion, TypeScriptVersion: typewakeCompilerVersion,
-			Mode: mode, File: file.FileName(), Line: startLine + 1, Column: int(startCol) + 1,
+			Mode: mode, File: string(file.FileName()), Line: startLine + 1, Column: int(startCol) + 1,
 			Source: source, Result: result, ExpandedResult: expandedUnion, Events: events, Omitted: omitted,
 		}
 		if t.Flags()&checker.TypeFlagsObject != 0 {
@@ -485,15 +486,9 @@ func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsopti
 	// Choose a name absent from both the input and the program, including ambient declarations.
 	operand := stmts[0].Type().AsParenthesizedTypeNode().Type
 	hasName := func(name string) bool {
-		if _, exists := snippet.Identifiers[name]; exists {
-			return true
-		}
-		for _, source := range original.SourceFiles() {
-			if _, exists := source.Identifiers[name]; exists {
-				return true
-			}
-		}
-		return false
+		return snippet.HasIdentifier(name) || slices.ContainsFunc(original.SourceFiles(), func(source *ast.SourceFile) bool {
+			return source.HasIdentifier(name)
+		})
 	}
 	// The first candidate must differ from the name used to parse the operand in isolation.
 	name := baseName + "1"
@@ -504,16 +499,14 @@ func prepareTypewakeProbe(sys *osSys, original *compiler.Program, config *tsopti
 	inserted := prefix + expression + suffix
 	contents := file.Text()[:at] + inserted + file.Text()[at:]
 	fs := sys.FS()
-	sensitive := fs.UseCaseSensitiveFileNames()
-	path := tspath.GetCanonicalFileName(file.FileName(), sensitive)
-	wrapped := wrapvfs.Wrap(fs, wrapvfs.Replacements{ReadFile: func(fileName string) (string, bool) {
-		if tspath.GetCanonicalFileName(fileName, sensitive) == path {
+	wrapped := wrapvfs.Wrap(fs, wrapvfs.Replacements{ReadFile: func(fileName tspath.RootedFilePath) (string, bool) {
+		if fs.CaseSensitivity().CompareFilePaths(fileName, file.FileName()) == 0 {
 			return contents, true
 		}
 		return fs.ReadFile(fileName)
 	}})
-	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), wrapped, sys.DefaultLibraryPath(), cache, nil)
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+	host := compiler.NewCachedFSCompilerHost(wrapped, sys.DefaultLibraryPath(), cache, nil, nil)
+	program, _ := compiler.NewProgram(context.Background(), compiler.ProgramOptions{Config: config, Host: host})
 	copy := program.GetSourceFile(file.FileName())
 	if copy == nil || copy.Text() != contents {
 		return nil, fmt.Errorf("could not load the in-memory source")
@@ -612,7 +605,7 @@ func (p *typewakeProbe) diagnostics(diagnostics []*ast.Diagnostic) error {
 }
 
 func (p *typewakeProbe) originalLine(file string, line int) (string, int) {
-	if file != p.file.FileName() || line < p.firstLine {
+	if file != string(p.file.FileName()) || line < p.firstLine {
 		return file, line
 	}
 	if line >= p.firstLine+p.linesAdded {
@@ -730,7 +723,8 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 		}
 		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, d.Pos())
 		// A speculative or directive-suppressed guard is not an emitted diagnostic.
-		if d.Code() == 2589 {
+		switch d.Code() {
+		case 2589, 5114, 5115:
 			before := len(report.limits)
 			for _, guard := range []string{"instantiationDepth", "instantiationCount", "tailIterations"} {
 				if event, ok := observed[hit{span{d.Pos(), d.End()}, guard}]; ok {
@@ -750,7 +744,7 @@ func typewakeCheckLocation(program *compiler.Program, file *ast.SourceFile, posi
 						if len(runes) > 160 {
 							source = string(runes[:160]) + "…"
 						}
-						limit.Branches = append(limit.Branches, typewakeLimitBranch{sourceFile.FileName(), line + 1, int(col) + 1, source})
+						limit.Branches = append(limit.Branches, typewakeLimitBranch{string(sourceFile.FileName()), line + 1, int(col) + 1, source})
 					}
 					report.limits = append(report.limits, limit)
 				}
@@ -817,13 +811,13 @@ func printTypewakeCheckedTrace(file string, line, column int, report typewakePro
 	for _, limit := range report.limits {
 		switch limit.Guard {
 		case "instantiationDepth":
-			fmt.Printf("%s:%d:%d: TS2589: reached a depth of %d nested type instantiations\n", file, limit.Line, limit.Column, limit.Value)
+			fmt.Printf("%s:%d:%d: TS%d: reached a depth of %d nested type instantiations\n", file, limit.Line, limit.Column, limit.Code, limit.Value)
 		case "instantiationCount":
-			fmt.Printf("%s:%d:%d: TS2589: reached the local budget of %d type instantiations\n", file, limit.Line, limit.Column, limit.Value)
+			fmt.Printf("%s:%d:%d: TS%d: reached the local budget of %d type instantiations\n", file, limit.Line, limit.Column, limit.Code, limit.Value)
 		case "tailIterations":
-			fmt.Printf("%s:%d:%d: TS2589: reached %d tail iterations in a conditional type\n", file, limit.Line, limit.Column, limit.Value)
+			fmt.Printf("%s:%d:%d: TS%d: reached %d tail iterations in a conditional type\n", file, limit.Line, limit.Column, limit.Code, limit.Value)
 		default:
-			fmt.Printf("%s:%d:%d: TS2589: checker limit was not recorded\n", file, limit.Line, limit.Column)
+			fmt.Printf("%s:%d:%d: TS%d: checker limit was not recorded\n", file, limit.Line, limit.Column, limit.Code)
 		}
 		if limit.InstantiationPath != nil {
 			printTypewakeInstantiationPath(*limit.InstantiationPath)
@@ -906,29 +900,26 @@ func typewakeUsageError(message string) int {
 	return 2
 }
 
-func typewakeConfig(sys *osSys, cache *tsc.ExtendedConfigCache, fileName, project string) (*tsoptions.ParsedCommandLine, error) {
+func typewakeConfig(sys *osSys, cache *tsc.ExtendedConfigCache, fileName tspath.RootedFilePath, project string) (*tsoptions.ParsedCommandLine, error) {
+	var configFile tspath.RootedFilePath
 	if project != "" {
-		project = tspath.GetNormalizedAbsolutePath(project, sys.GetCurrentDirectory())
-		if sys.FS().DirectoryExists(project) {
-			project = tspath.CombinePaths(project, "tsconfig.json")
+		path := tspath.ToRootedPath(project, sys.GetCurrentDirectory())
+		if dir := tspath.RootedDirectoryPathFromPath(path); sys.FS().DirectoryExists(dir) {
+			configFile = dir.ResolveFile("tsconfig.json")
+		} else {
+			configFile = tspath.RootedFilePathFromPath(path)
 		}
 	} else {
-		for dir := tspath.GetDirectoryPath(fileName); ; dir = tspath.GetDirectoryPath(dir) {
-			candidate := tspath.CombinePaths(dir, "tsconfig.json")
-			if sys.FS().FileExists(candidate) {
-				project = candidate
-				break
-			}
-			if dir == tspath.GetDirectoryPath(dir) {
-				break
-			}
-		}
+		configFile, _ = fileName.Directory().ForEachAncestorDirectory(func(dir tspath.RootedDirectoryPath) (tspath.RootedFilePath, bool) {
+			candidate := dir.ResolveFile("tsconfig.json")
+			return candidate, sys.FS().FileExists(candidate)
+		})
 	}
-	if project == "" {
-		return tsoptions.ParseCommandLine([]string{"--strict", fileName}, sys), nil
+	if configFile == "" {
+		return tsoptions.ParseCommandLine([]string{"--strict", string(fileName)}, sys.FS(), sys.GetCurrentDirectory()), nil
 	}
 
-	config, errors := tsoptions.GetParsedCommandLineOfConfigFile(project, nil, nil, sys, cache)
+	config, errors := tsoptions.GetParsedCommandLineOfConfigFile(configFile, nil, nil, tsoptions.NewDefaultParseConfigHost(sys.FS()), cache)
 	if config != nil {
 		errors = append(errors, config.Errors...)
 	}
@@ -937,7 +928,7 @@ func typewakeConfig(sys *osSys, cache *tsc.ExtendedConfigCache, fileName, projec
 		for _, diagnostic := range errors {
 			report(diagnostic)
 		}
-		return nil, fmt.Errorf("could not load %s", project)
+		return nil, fmt.Errorf("could not load %s", configFile)
 	}
 	return config, nil
 }
@@ -1340,7 +1331,7 @@ func typewakeDiagnostics(messages []*ast.Diagnostic, probe *typewakeProbe) []typ
 		detail := typewakeDiagnostic{Code: message.Code(), Message: message.Localize(locale.Default), Details: typewakeDiagnostics(message.MessageChain(), probe)}
 		if file := message.File(); probe != nil && file != nil && message.Pos() >= 0 {
 			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, message.Pos())
-			detail.File, detail.Line = probe.originalLine(file.FileName(), line+1)
+			detail.File, detail.Line = probe.originalLine(string(file.FileName()), line+1)
 			detail.Column = int(col) + 1
 			for i := range detail.Details {
 				child := &detail.Details[i]
@@ -1527,7 +1518,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			CalleeInitializer    *calleeInitializer   `json:"calleeInitializer,omitempty"`
 			Diagnostics          []typewakeDiagnostic `json:"diagnostics"`
 			EnclosingDiagnostics []typewakeDiagnostic `json:"enclosingDiagnostics,omitempty"`
-		}{1, file.FileName(), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, callDiagnostics...), enclosingDiagnostics}
+		}{1, string(file.FileName()), line + 1, int(col) + 1, source, call, initializer, append([]typewakeDiagnostic{}, callDiagnostics...), enclosingDiagnostics}
 		return writeTypewakeJSON(out)
 	}
 
@@ -1544,7 +1535,7 @@ func printTypewakeCall(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 		}
 		if selected.File != "" {
 			name := selected.File
-			if name == file.FileName() {
+			if name == string(file.FileName()) {
 				name = inputFileName
 			}
 			fmt.Printf("  selected overload (%s check) at %s:%d:%d\n    signature: %s\n", check, name, selected.Line, selected.Column, selected.Signature)
@@ -1639,13 +1630,13 @@ func printTypewakeCallBinding(indent string, b checker.TypewakeCallBinding) {
 		return
 	}
 	if len(b.CovariantOrigins) != 0 {
-		fmt.Printf("%s  covariant candidates (deeper matches first):\n", indent)
+		fmt.Printf("%s  covariant candidates:\n", indent)
 		for _, candidate := range b.CovariantOrigins {
 			fmt.Printf("%s    %s", indent, candidate.Type)
 			if candidate.UnionArm != "" {
 				fmt.Printf(" ← %s", candidate.UnionArm)
 			}
-			fmt.Printf(" (depth %d)\n", candidate.Depth)
+			fmt.Println()
 		}
 	} else if len(b.CovariantCandidates) != 0 {
 		fmt.Printf("%s  covariant candidates: %s\n", indent, strings.Join(b.CovariantCandidates, "; "))
@@ -1688,12 +1679,12 @@ func printTypewakeProjectRelationCosts(project string, outputJSON bool) int {
 	options := config.CompilerOptions()
 	options.NoEmit = core.TSTrue
 	options.SingleThreaded = core.TSTrue
-	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), sys.FS(), sys.DefaultLibraryPath(), cache, nil)
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
-
+	host := compiler.NewCachedFSCompilerHost(sys.FS(), sys.DefaultLibraryPath(), cache, nil, nil)
 	ctx := context.Background()
+	program, _ := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: config, Host: host})
+
 	out := typewakeProjectCostReport{
-		SchemaVersion: 1, Project: options.ConfigFilePath, Files: []checker.TypewakeProjectCostFile{},
+		SchemaVersion: 1, Project: string(options.ConfigFilePath), Files: []checker.TypewakeProjectCostFile{},
 	}
 	// Use the same diagnostic pipeline as a cold tsc --noEmit check. Opening
 	// the sole checker here (inside the semantic phase) leaves the compiler's
@@ -1836,7 +1827,7 @@ func printTypewakeRelations(c *checker.Checker, file *ast.SourceFile, line int, 
 			Hits          []checker.TypewakeRelationHit     `json:"hits"`
 			Omitted       int                               `json:"omitted"`
 			Unions        []checker.TypewakeUnionComparison `json:"unions,omitempty"`
-		}{1, file.FileName(), line + 1, hits, omitted, unions}
+		}{1, string(file.FileName()), line + 1, hits, omitted, unions}
 		return writeTypewakeJSON(out)
 	}
 	if len(hits) == 0 && len(unions) == 0 {
@@ -1917,7 +1908,7 @@ func printTypewakeFlow(c *checker.Checker, file *ast.SourceFile, node *ast.Node,
 			Steps         []checker.TypewakeFlowStep `json:"steps"`
 			Omitted       int                        `json:"omitted"`
 			Diagnostics   []typewakeDiagnostic       `json:"diagnostics"`
-		}{1, file.FileName(), line + 1, int(column) + 1, node.Text(), resolvedType, resolved, steps, omitted, details}
+		}{1, string(file.FileName()), line + 1, int(column) + 1, node.Text(), resolvedType, resolved, steps, omitted, details}
 		return writeTypewakeJSON(out)
 	}
 	if resolvedType != "" {

@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
 type costSite struct {
@@ -67,7 +67,7 @@ func (c *Checker) TypewakeHotspots(check func()) (owned uint64, top []TypewakeHo
 	for site, counts := range c.costSites {
 		owned += counts.self
 		if counts.self != 0 {
-			rows = append(rows, row{site, ast.GetSourceFileOfNode(site.node).FileName(), counts})
+			rows = append(rows, row{site, string(ast.GetSourceFileOfNode(site.node).FileName()), counts})
 		}
 	}
 	slices.SortFunc(rows, func(a, b row) int {

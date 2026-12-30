@@ -66,18 +66,17 @@ void test("hotspots uses checked text and leaves build state alone", () => {
 });
 
 void test("hotspots preserves the cold compiler's order-dependent diagnostic", () => {
-  // The pinned compiler can compute different recursive variance in different orders.
+  // TypeScript 7.1 can miss this error when an earlier assignment computes the variance of Err first.
   // https://github.com/microsoft/TypeScript/issues/65886
   const root = mkdtempSync(join(tmpdir(), "typewake-variance-"));
   const declarations = [
-    "interface Err<T, E> { f(): Ok<T, E>; g(fn: (e: E) => void): void }",
-    "interface Ok<T, E> { f(): Err<T, E> }",
-    'type A = { tag: "a" }; type B = { tag: "b" }; type C = { tag: "c" };',
-    "declare const o: Ok<number, A | B>;",
-    "declare const e: Err<number, A>;",
+    "interface Ok<T, E> { value: T; err(): Err<T, E> }",
+    "interface Err<T, E> { orNull(): Err<T | null, E>; ok(): Ok<T, E>; error: E }",
+    "declare const ok: Ok<number, string | number>;",
+    "declare const err: Err<number, string>;",
   ].join("\n");
-  const invalid = "export const result: Ok<number, A | C> = o;";
-  const valid = "export const wider: Err<number, A | C> = e;";
+  const invalid = "export const result: Ok<number, string | boolean> = ok;";
+  const valid = "export const wider: Err<number, string | boolean> = err;";
   try {
     writeFileSync(
       join(root, "tsconfig.json"),
@@ -86,9 +85,9 @@ void test("hotspots preserves the cold compiler's order-dependent diagnostic", (
         compilerOptions: { strict: true, target: "es2022" },
       }),
     );
-    for (const { assignments, status } of [
-      { assignments: [invalid, valid], status: 1 },
-      { assignments: [valid, invalid], status: 0 },
+    for (const { assignments, errors } of [
+      { assignments: [invalid, valid], errors: true },
+      { assignments: [valid, invalid], errors: false },
     ]) {
       writeFileSync(join(root, "fixture.ts"), [declarations, ...assignments, ""].join("\n"));
       const baseline = run(
@@ -105,8 +104,8 @@ void test("hotspots preserves the cold compiler's order-dependent diagnostic", (
         root,
       );
       const result = run(typewake, ["hotspots"], root);
-      assert.equal(baseline.status, status);
-      assert.equal(result.status, status);
+      assert.equal(baseline.status, errors ? 2 : 0);
+      assert.equal(result.status, errors ? 1 : 0);
       assert.equal(result.stderr, baseline.stdout.split(/^Files:/m, 1)[0]);
       const count = /^Instantiations:\s*(\d+)/m.exec(baseline.stdout)?.[1];
       assert.ok(count);

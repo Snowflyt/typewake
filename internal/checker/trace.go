@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
 const typewakeMaxEvents = 10000
@@ -173,7 +173,7 @@ func (tr *typewakeCapture) collapsedIntersection(t *Type, parts []*Type, result 
 	}
 	tr.steps++
 	event := typewakeEvent{capture: tr, TypewakeEvent: TypewakeEvent{
-		Step: tr.steps, Parent: tr.active, Kind: "intersection-never", File: file.FileName(),
+		Step: tr.steps, Parent: tr.active, Kind: "intersection-never", File: string(file.FileName()),
 		Line:  scanner.GetECMALineOfPosition(file, scanner.GetTokenPosOfNode(node, file, false)) + 1,
 		Check: strings.Join(inputs, " & "), Pattern: scanner.GetTextOfNode(node),
 		Result: typewakeType(result, 0), ResultID: uint64(result.id),
@@ -235,23 +235,23 @@ func typewakeInstantiationSite(frame typewakeInstantiationFrame) (site TypewakeI
 		symbol = t.symbol
 	}
 	if symbol != nil {
-		site.Type = symbol.Name
+		site.Type = symbol.Name()
 	}
 	if t.flags&TypeFlagsIndexedAccess != 0 {
 		indexed := t.AsIndexedAccessType()
 		symbol = typewakeInstantiationSymbol(indexed.objectType)
 		object, key := "<type>", "<key>"
 		if symbol != nil {
-			object = symbol.Name
+			object = symbol.Name()
 		}
 		if index := typewakeInstantiationSymbol(indexed.indexType); index != nil {
-			key = index.Name
+			key = index.Name()
 		}
 		site.Type = object + "[" + key + "]"
 	}
 	var node *ast.Node
-	if symbol != nil && len(symbol.Declarations) != 0 {
-		node = symbol.Declarations[0]
+	if symbol != nil && len(symbol.Declarations()) != 0 {
+		node = symbol.Declarations()[0]
 	}
 	if site.Type == "" {
 		if t.flags&TypeFlagsConditional != 0 {
@@ -265,7 +265,7 @@ func typewakeInstantiationSite(frame typewakeInstantiationFrame) (site TypewakeI
 		if file := ast.GetSourceFileOfNode(node); file != nil {
 			pos := scanner.GetTokenPosOfNode(node, file, false)
 			line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
-			site.File, site.Line, site.Column = file.FileName(), line+1, int(col)+1
+			site.File, site.Line, site.Column = string(file.FileName()), line+1, int(col)+1
 		}
 	}
 	return site
@@ -311,13 +311,13 @@ func (c *Checker) typewakeRecordLimit(d *ast.Diagnostic, tail int, blocked typew
 	}
 	path := func() TypewakeInstantiationPath {
 		var stack []typewakeInstantiationFrame
-		if c.instantiationDepth != 0 {
-			stack = c.typewakeInstantiationFrames[:c.instantiationDepth]
+		if len(c.instantiationStack) != 0 {
+			stack = c.typewakeInstantiationFrames[:len(c.instantiationStack)]
 		}
 		return typewakeInstantiationPath(stack, blocked)
 	}
-	if c.instantiationDepth == 100 {
-		c.TypewakeLimit(d, "instantiationDepth", c.instantiationDepth, c.typewakeLimitBranches, path)
+	if len(c.instantiationStack) == 100 {
+		c.TypewakeLimit(d, "instantiationDepth", 100, c.typewakeLimitBranches, path)
 	}
 	if c.instantiationCount >= 5_000_000 {
 		c.TypewakeLimit(d, "instantiationCount", c.instantiationCount, c.typewakeLimitBranches, path)
@@ -330,7 +330,7 @@ func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, prev
 	}
 	node := root.node.CheckType
 	file := ast.GetSourceFileOfNode(node)
-	if file == nil || (capture == nil && filepath.Base(file.FileName()) != typewakeFile) {
+	if file == nil || (capture == nil && filepath.Base(string(file.FileName())) != typewakeFile) {
 		return typewakeEvent{}
 	}
 	line := scanner.GetECMALineOfPosition(file, scanner.GetTokenPosOfNode(node, file, false)) + 1
@@ -354,7 +354,7 @@ func typewakeStart(root *ConditionalRoot, capture *typewakeCapture, parent, prev
 	}
 	return typewakeEvent{
 		TypewakeEvent: TypewakeEvent{
-			Step: capture.steps, Parent: parent, Previous: previous, File: file.FileName(),
+			Step: capture.steps, Parent: parent, Previous: previous, File: string(file.FileName()),
 			Line: line, Alias: name, Pattern: pattern,
 		},
 		capture: capture,
@@ -454,14 +454,15 @@ func typewakeType(t *Type, depth int) string {
 		return ""
 	}
 	if depth < 4 {
-		switch data := t.data.(type) {
-		case *IntrinsicType:
-			return data.intrinsicName
-		case *LiteralType:
-			if s, ok := data.value.(string); ok {
+		switch t.kind {
+		case typeKindIntrinsic:
+			return t.AsIntrinsicType().intrinsicName
+		case typeKindLiteral:
+			literal := t.AsLiteralType()
+			if s, ok := literal.value.(string); ok {
 				return strconv.Quote(s)
 			}
-			return data.String()
+			return literal.String()
 		}
 		if t.IsTupleType() {
 			ref := t.AsTypeReference()
@@ -516,7 +517,6 @@ type TypewakeCovariantMerge struct {
 type TypewakeCandidateOrigin struct {
 	Type     string `json:"type"`
 	UnionArm string `json:"unionArm,omitempty"`
-	Depth    int    `json:"depth"`
 }
 
 type TypewakeCallBinding struct {
@@ -605,13 +605,8 @@ type typewakeCallBinding struct {
 	value                    *Type
 	origin                   string
 	covariant, contravariant []*Type
-	covarianceOrigins        []typewakeCandidateOrigin
+	candidateArms            []*Type
 	omitted                  int
-}
-
-type typewakeCandidateOrigin struct {
-	arm   *Type
-	depth int
 }
 
 func (capture *typewakeCallCapture) recordCovariantArm(info *InferenceInfo, candidate, arm *Type) {
@@ -639,8 +634,8 @@ type typewakeRejectedArgument struct {
 }
 
 func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inference *InferenceContext, args []*Type) {
-	bindings := make([]typewakeCallBinding, len(candidate.typeParameters))
-	for i, param := range candidate.typeParameters {
+	bindings := make([]typewakeCallBinding, len(candidate.TypeParameters()))
+	for i, param := range candidate.TypeParameters() {
 		binding := &bindings[i]
 		binding.name = ast.SymbolName(param.symbol)
 		binding.value = args[i]
@@ -661,9 +656,9 @@ func (capture *typewakeCallCapture) bind(instance, candidate *Signature, inferen
 			if arms := capture.covariantArms[info]; len(binding.covariant) > 1 && len(arms) > 0 {
 				for _, candidate := range binding.covariant {
 					if arms[candidate] != nil {
-						binding.covarianceOrigins = make([]typewakeCandidateOrigin, len(binding.covariant))
+						binding.candidateArms = make([]*Type, len(binding.covariant))
 						for j, retained := range binding.covariant {
-							binding.covarianceOrigins[j] = typewakeCandidateOrigin{arms[retained], info.candidateDepths[j]}
+							binding.candidateArms[j] = arms[retained]
 						}
 						break
 					}
@@ -691,11 +686,10 @@ func (c *Checker) typewakeCallBindings(bindings []typewakeCallBinding) []Typewak
 		for i, t := range b.covariant {
 			candidate := c.TypeToString(t)
 			binding.CovariantCandidates = append(binding.CovariantCandidates, candidate)
-			if i < len(b.covarianceOrigins) {
-				origin := b.covarianceOrigins[i]
-				item := TypewakeCandidateOrigin{Type: candidate, Depth: origin.depth}
-				if origin.arm != nil {
-					item.UnionArm = c.TypeToString(origin.arm)
+			if i < len(b.candidateArms) {
+				item := TypewakeCandidateOrigin{Type: candidate}
+				if arm := b.candidateArms[i]; arm != nil {
+					item.UnionArm = c.TypeToString(arm)
 				}
 				binding.CovariantOrigins = append(binding.CovariantOrigins, item)
 			}
@@ -771,7 +765,7 @@ func (c *Checker) TypewakeCheckCall(ctx context.Context, node *ast.Node) (Typewa
 		if declaration := selected.Declaration(); declaration != nil {
 			if source := ast.GetSourceFileOfNode(declaration); source != nil {
 				line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(source, scanner.GetTokenPosOfNode(declaration, source, false))
-				overload.File, overload.Line, overload.Column = source.FileName(), line+1, int(column)+1
+				overload.File, overload.Line, overload.Column = string(source.FileName()), line+1, int(column)+1
 			}
 		}
 		out.SelectedOverload = overload
@@ -823,10 +817,10 @@ func (c *Checker) TypewakeCalleeInitializer(call *ast.Node) *ast.Node {
 		return nil
 	}
 	symbol := c.getResolvedSymbolOrNil(callee)
-	if symbol == nil || symbol.ValueDeclaration == nil {
+	if symbol == nil || symbol.ValueDeclaration() == nil {
 		return nil
 	}
-	decl := symbol.ValueDeclaration
+	decl := symbol.ValueDeclaration()
 	if !ast.IsVariableDeclaration(decl) || decl.Type() != nil || decl.Initializer() == nil ||
 		c.getCombinedNodeFlagsCached(decl)&ast.NodeFlagsConst == 0 ||
 		ast.GetSourceFileOfNode(decl) != ast.GetSourceFileOfNode(call) {

@@ -618,7 +618,7 @@ void test("shows typewake help and the pinned compiler version", () => {
   assert.match(traceHelp.stdout, /--why STEP.*printed step number/);
   const version = spawnSync(typewake, ["--version"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), "typewake 0.1.0 (TypeScript 7.0.2)");
+  assert.equal(version.stdout.trim(), "typewake 0.1.0 (TypeScript 7.1.2)");
   const invalid = spawnSync(typewake, ["demo.ts"], { cwd: fixtures, encoding: "utf8" });
   assert.equal(invalid.status, 2);
   assert.match(invalid.stderr, /unknown command demo\.ts/);
@@ -634,7 +634,7 @@ void test("reports the selected location in versioned JSON", () => {
   const trace = JSON.parse(result.stdout) as UseSiteTrace;
   assert.equal(trace.schemaVersion, 1);
   assert.equal(trace.typewakeVersion, "0.1.0");
-  assert.equal(trace.typescriptVersion, "7.0.2");
+  assert.equal(trace.typescriptVersion, "7.1.2");
   assert.match(trace.file, /[\\/]use-site\.ts$/);
   assert.equal(trace.line, 5);
   assert.equal(trace.column, 22);
@@ -812,7 +812,7 @@ void test("preserves stock diagnostics with call tracing instrumentation install
   const stockResult = compile(stock, args);
   const wakeResult = compile(typewake, args);
 
-  assert.equal(stockResult.status, 1);
+  assert.equal(stockResult.status, 2);
   assert.equal(wakeResult.status, stockResult.status);
   assert.equal(wakeResult.stdout, stockResult.stdout);
   assert.match(wakeResult.stdout, /call\.ts\(15,23\): error TS2345/);
@@ -930,7 +930,7 @@ void test("keeps stock diagnostics for contextual call returns", () => {
   const stockResult = compile(stock, args);
   const wakeResult = compile(typewake, args);
 
-  assert.equal(stockResult.status, 1);
+  assert.equal(stockResult.status, 2);
   assert.equal(wakeResult.status, stockResult.status);
   assert.equal(wakeResult.stdout, stockResult.stdout);
   assert.match(wakeResult.stdout, /call-context\.ts\(2,\d+\): error TS2322/);
@@ -997,7 +997,7 @@ export function check<T, U, E>(
     const compileArgs = ["--noEmit", input];
     const stockRun = compile(stock, compileArgs);
     const wakeRun = compile(typewake, compileArgs);
-    assert.equal(stockRun.status, enclosingCodes.length ? 1 : 0, stockRun.stdout);
+    assert.equal(stockRun.status, enclosingCodes.length ? 2 : 0, stockRun.stdout);
     assert.equal(wakeRun.status, stockRun.status);
     assert.equal(wakeRun.stdout, stockRun.stdout);
     assert.equal(wakeRun.stderr, stockRun.stderr);
@@ -1250,7 +1250,7 @@ void test("flow distinguishes inferred empty object origins by declaration ident
   writeFileSync(file, lines.join("\n") + "\n");
   const native = compile(stock, ["--noEmit", file]);
   const patched = compile(typewake, ["--noEmit", file]);
-  assert.equal(native.status, 1);
+  assert.equal(native.status, 2);
   assert.deepEqual(
     [patched.status, patched.stdout, patched.stderr],
     [native.status, native.stdout, native.stderr],
@@ -1339,10 +1339,10 @@ void test("checks project recursion limits without warming them with the isolate
   const eq = "type Eq<A,B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;";
   const assertType = "type Assert<T extends true> = T;";
   const inputs = [
-    ["Head", 48, undefined, undefined],
-    ["Head", 49, "instantiationDepth", 100],
-    ["Tail", 999, undefined, undefined],
-    ["Tail", 1000, "tailIterations", 1000],
+    ["Head", 48, undefined, undefined, undefined],
+    ["Head", 49, 5114, "instantiationDepth", 100],
+    ["Tail", 999, undefined, undefined, undefined],
+    ["Tail", 1000, 2589, "tailIterations", 1000],
   ] as const;
 
   function check(file: string, line: number, col: number) {
@@ -1420,7 +1420,7 @@ void test("checks project recursion limits without warming them with the isolate
   }
 
   configure(["case.ts"]);
-  for (const [alias, count, guard, value] of inputs) {
+  for (const [alias, count, code, guard, value] of inputs) {
     const str = "a".repeat(count);
     const expected = alias === "Head" ? str : "";
     const source = `type Result = Assert<Eq<${alias}<"${str}">, "${expected}">>;`;
@@ -1428,11 +1428,11 @@ void test("checks project recursion limits without warming them with the isolate
     const lines = [alias === "Head" ? head : tail, eq, assertType, source];
     writeFileSync(join(dir, "case.ts"), lines.join("\n"));
     const native = stockCheck();
-    assert.equal(native.status, guard ? 1 : 0, native.stdout);
+    assert.equal(native.status, guard ? 2 : 0, native.stdout);
     const trace = check("case.ts", 4, col);
     if (guard) {
-      assert.match(native.stdout, /TS2589/);
-      assert.deepEqual(trace.checkedLimits, [{ code: 2589, line: 4, column: col, guard, value }]);
+      assert.ok(native.stdout.includes(`error TS${String(code)}: `), native.stdout);
+      assert.deepEqual(trace.checkedLimits, [{ code, line: 4, column: col, guard, value }]);
     } else {
       assert.deepEqual(trace.checkedLimits, []);
     }
@@ -1481,7 +1481,7 @@ void test("checks project recursion limits without warming them with the isolate
   for (const size of [18, 19]) {
     writeFileSync(join(dir, "case.ts"), split + `\ntype Count = Split<"${"a".repeat(size)}">;`);
     const native = stockCheck();
-    assert.equal(native.status, size === 18 ? 0 : 1, native.stdout);
+    assert.equal(native.status, size === 18 ? 0 : 2, native.stdout);
     if (size === 19) {
       assert.match(native.stdout, /TS2589/);
       const run = spawnSync(typewake, ["trace", "case.ts:2:14", "--check"], {
@@ -1509,7 +1509,7 @@ void test("checks project recursion limits without warming them with the isolate
     missing.stdout,
     /^TS2304 at 1:15: Cannot find name .Missing.\.\nIsolated result: \(unresolved\)\n$/,
   );
-  assert.equal(stockCheck().status, 1);
+  assert.equal(stockCheck().status, 2);
 
   // Stock checks Box's lazy member during assignment and reports on q, not on Target.
   const bindings = 'const fine: Target = { payload: "" }, q: Target = t;';
@@ -1527,20 +1527,20 @@ void test("checks project recursion limits without warming them with the isolate
     ].join("\n"),
   );
   const native = stockCheck();
-  assert.equal(native.status, 1);
+  assert.equal(native.status, 2);
   const q = bindings.indexOf("q:") + 1;
   const call = initializer.indexOf("expand") + 1;
   for (const [line, column] of [
     [5, q],
     [7, call],
   ] as const) {
-    assert.ok(native.stdout.includes(`case.ts(${String(line)},${String(column)}): error TS2589`));
+    assert.ok(native.stdout.includes(`case.ts(${String(line)},${String(column)}): error TS5114`));
     assert.deepEqual(check("case.ts", line, column).checkedLimits, [
-      { code: 2589, line, column, guard: "instantiationDepth", value: 100 },
+      { code: 5114, line, column, guard: "instantiationDepth", value: 100 },
     ]);
   }
   assert.deepEqual(check("case.ts", 5, bindings.lastIndexOf("Target") + 1).checkedLimits, [
-    { code: 2589, line: 5, column: q, guard: "instantiationDepth", value: 100 },
+    { code: 5114, line: 5, column: q, guard: "instantiationDepth", value: 100 },
   ]);
   assert.deepEqual(check("case.ts", 5, bindings.indexOf("Target") + 1).checkedLimits, []);
   assert.deepEqual(check("case.ts", 7, initializer.indexOf("Target") + 1).checkedLimits, []);
@@ -1573,7 +1573,7 @@ void test("checks project recursion limits without warming them with the isolate
     ["warm.ts", "use.ts", 0],
   ] as const) {
     configure(["defs.ts", first, second]);
-    assert.equal(stockCheck().status, errors);
+    assert.equal(stockCheck().status, errors ? 2 : 0);
     assert.equal(check("use.ts", 4, 20).checkedLimits.length, errors);
   }
 });
@@ -1713,7 +1713,7 @@ const control = function whyNot(value, other) {
 
   const stockRun = spawnSync(stock, ["-p", config], { cwd: dir, encoding: "utf8" });
   const wakeRun = spawnSync(typewake, ["tsc", "-p", config], { cwd: dir, encoding: "utf8" });
-  assert.equal(stockRun.status, 1);
+  assert.equal(stockRun.status, 2);
   assert.match(stockRun.stdout, /compare\.js\(2,26\): error TS7023/);
   assert.equal(wakeRun.status, stockRun.status);
   assert.equal(wakeRun.stdout, stockRun.stdout);
@@ -1767,20 +1767,20 @@ explicit({ data: { name: "example" } });
     assert.equal(run.status, 0, run.stderr);
     const trace = JSON.parse(run.stdout) as {
       bindings: {
-        covariantOrigins?: { type: string; unionArm: string; depth: number }[];
+        covariantOrigins?: { type: string; unionArm: string }[];
         covariantMerge?: { rule: string; result: string };
         type: string;
       }[];
     };
     assert.deepEqual(trace.bindings[0]?.covariantOrigins, [
-      { type: first, unionArm: "T[]", depth: 2 },
-      { type: "Row", unionArm: "Ref<T[], T[]>", depth: 1 },
+      { type: first, unionArm: "T[]" },
+      { type: "Row", unionArm: "Ref<T[], T[]>" },
     ]);
     assert.deepEqual(trace.bindings[0]?.covariantMerge, { rule: "subtype-scan", result: first });
     assert.equal(trace.bindings[0]?.type, first);
     const stockRun = compile(stock, ["--noEmit", input]);
     const wakeRun = compile(typewake, ["--noEmit", input]);
-    assert.equal(stockRun.status, 1);
+    assert.equal(stockRun.status, 2);
     assert.equal(wakeRun.status, stockRun.status);
     assert.equal(wakeRun.stdout, stockRun.stdout);
     assert.equal(wakeRun.stderr, stockRun.stderr);
@@ -1867,7 +1867,7 @@ const passed: Target = right;
 
   const stockRun = compile(stock, ["--noEmit", input]);
   const wakeRun = compile(typewake, ["--noEmit", input]);
-  assert.equal(stockRun.status, 1);
+  assert.equal(stockRun.status, 2);
   assert.equal(wakeRun.status, stockRun.status);
   assert.equal(wakeRun.stdout, stockRun.stdout);
 });
@@ -1910,7 +1910,7 @@ const good: A | B = right;
 
   const stockRun = compile(stock, ["--noEmit", input]);
   const wakeRun = compile(typewake, ["--noEmit", input]);
-  assert.equal(stockRun.status, 1);
+  assert.equal(stockRun.status, 2);
   assert.equal(wakeRun.status, stockRun.status);
   assert.equal(wakeRun.stdout, stockRun.stdout);
 });
@@ -1991,7 +1991,7 @@ void test("flow follows a loop cache hit back to the earlier check", (t) => {
 
   for (const [file, exit] of [
     [original, 0],
-    [control, 1],
+    [control, 2],
     [normal, 0],
   ] as const) {
     const patched = compile(typewake, ["--noEmit", file]);
@@ -2072,7 +2072,7 @@ void test("call shows the return inference cycle through a union assignment", (t
 
     const native = compile(stock, ["--noEmit", "--allowJs", "--checkJs", file]);
     const patched = compile(typewake, ["--noEmit", "--allowJs", "--checkJs", file]);
-    assert.equal(native.status, cycle ? 1 : 0);
+    assert.equal(native.status, cycle ? 2 : 0);
     assert.deepEqual(
       [patched.status, patched.stdout, patched.stderr],
       [native.status, native.stdout, native.stderr],
@@ -2097,7 +2097,7 @@ void test("call accepts the TS7023 diagnostic location and follows the recorded 
     cwd: dir,
     encoding: "utf8",
   });
-  assert.equal(compiler.status, 1);
+  assert.equal(compiler.status, 2);
   assert.match(compiler.stdout, /flow-recursive\.js\(2,26\): error TS7023/);
 
   const plain = spawnSync(typewake, ["call", diagnosticLocation], { cwd: dir, encoding: "utf8" });
@@ -2329,7 +2329,7 @@ choose({})
   const compileArgs = ["--noEmit", input];
   const stockRun = compile(stock, compileArgs);
   const wakeRun = compile(typewake, compileArgs);
-  assert.equal(stockRun.status, 1, stockRun.stdout);
+  assert.equal(stockRun.status, 2, stockRun.stdout);
   assert.equal(wakeRun.status, stockRun.status);
   assert.equal(wakeRun.stdout, stockRun.stdout);
   assert.equal(wakeRun.stderr, stockRun.stderr);
@@ -2532,7 +2532,7 @@ void test("project check distinguishes a valid HeadPart result from the same dis
       const args = ["--noEmit", "--strict", "--pretty", "false", "example.ts"];
       const plain = spawnSync(stock, args, { cwd: dir, encoding: "utf8" });
       const instrumented = spawnSync(typewake, ["tsc", ...args], { cwd: dir, encoding: "utf8" });
-      assert.equal(plain.status, size === 96 ? 0 : 1, plain.stdout);
+      assert.equal(plain.status, size === 96 ? 0 : 2, plain.stdout);
       assert.equal(instrumented.status, plain.status);
       assert.equal(instrumented.stdout, plain.stdout);
       assert.equal(instrumented.stderr, plain.stderr);
@@ -2924,7 +2924,7 @@ void test("relation --cost rolls up one stock-order project check", (t) => {
     ],
     { cwd: dir, encoding: "utf8" },
   );
-  assert.equal(baseline.status, 1, baseline.stderr);
+  assert.equal(baseline.status, 2, baseline.stderr);
   const stockCount = /^Instantiations:\s+(\d+)$/m.exec(baseline.stdout)?.[1];
   assert.ok(stockCount);
   assert.equal(report.projectCheckInstantiations, Number(stockCount));

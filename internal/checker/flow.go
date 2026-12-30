@@ -4,8 +4,8 @@ import (
 	"context"
 	"slices"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
 const maxTypewakeFlowSteps = 100
@@ -87,7 +87,7 @@ func (c *Checker) typewakeFlowDeclaration(reference *ast.Node) *ast.Node {
 	}
 	// Resolve only through the symbol the checker actually used for this reference.
 	if symbol := c.getResolvedSymbolOrNil(reference); symbol != nil {
-		return symbol.ValueDeclaration
+		return symbol.ValueDeclaration()
 	}
 	return nil
 }

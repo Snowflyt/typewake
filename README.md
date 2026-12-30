@@ -2,7 +2,7 @@
 
 typewake inspects what TypeScript's checker did at a source location. It can show why a conditional type took a branch, what a generic call inferred, how a variable narrowed, and which type comparisons did the most instantiation work.
 
-It bundles the TypeScript 7.0.2 checker (the Go implementation), not your project's installed TypeScript. Use `tsc` to find the error, then point typewake at the check you want to understand.
+It bundles the TypeScript 7.1.2 checker (the Go implementation), not your project's installed TypeScript. Use `tsc` to find the error, then point typewake at the check you want to understand.
 
 ![Terminal recording: typewake traces the failed match and probes the route with a trailing slash](docs/route.gif)
 

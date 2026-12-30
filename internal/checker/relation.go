@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
 type TypewakeRelationSite struct {
@@ -149,7 +149,7 @@ func (c *Checker) typewakeUnionLabels(arms []typewakeUnionArm) (string, map[*Typ
 			if _, exists := labels[arm.target]; exists {
 				continue
 			}
-			value := c.typewakeLiteralLabel(arm.target, property.Name)
+			value := c.typewakeLiteralLabel(arm.target, property.Name())
 			if value == "" {
 				labels = nil
 				break
@@ -162,7 +162,7 @@ func (c *Checker) typewakeUnionLabels(arms []typewakeUnionArm) (string, map[*Typ
 			labels[arm.target] = value
 		}
 		if len(labels) > 1 {
-			return property.Name, labels
+			return property.Name(), labels
 		}
 	}
 	return "", nil
@@ -428,9 +428,9 @@ func (f *typewakeCostFrame) leaveMember(c *Checker) {
 	owned := inclusive - call.children
 	if owned != 0 {
 		symbol := call.symbol
-		key := typewakeMemberKey{name: symbol.Name, declaration: symbol.ValueDeclaration}
-		if key.declaration == nil && len(symbol.Declarations) > 0 {
-			key.declaration = symbol.Declarations[0]
+		key := typewakeMemberKey{name: symbol.Name(), declaration: symbol.ValueDeclaration()}
+		if key.declaration == nil && len(symbol.Declarations()) > 0 {
+			key.declaration = symbol.Declarations()[0]
 		}
 		if key.declaration == nil {
 			key.anonymous = symbol
@@ -455,7 +455,7 @@ func (f *typewakeCostFrame) leaveMember(c *Checker) {
 					row.path = append(row.path, "…")
 				}
 				if len(f.stack) <= 7 || j < 3 || j >= len(f.stack)-3 {
-					row.path = append(row.path, m.symbol.Name)
+					row.path = append(row.path, m.symbol.Name())
 				}
 			}
 		}
@@ -594,7 +594,7 @@ func (c *Checker) typewakeCheckCompatibility(source, target *Type, relation *Rel
 func typewakeRelationSpan(file *ast.SourceFile, node *ast.Node) TypewakeRelationSpan {
 	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(file, scanner.GetTokenPosOfNode(node, file, false))
 	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(file, node.End())
-	return TypewakeRelationSpan{file.FileName(), line + 1, int(column) + 1, endLine + 1, int(endColumn) + 1}
+	return TypewakeRelationSpan{string(file.FileName()), line + 1, int(column) + 1, endLine + 1, int(endColumn) + 1}
 }
 
 // Capture only the supplied semantic check. Its caller controls source order.
@@ -618,7 +618,7 @@ func (c *Checker) TypewakeProjectRelationCosts(check func()) ([]TypewakeProjectC
 	})
 	files := make([]TypewakeProjectCostFile, 0, len(rows))
 	for _, row := range rows {
-		files = append(files, TypewakeProjectCostFile{row.file.FileName(), row.owned})
+		files = append(files, TypewakeProjectCostFile{string(row.file.FileName()), row.owned})
 	}
 	var next *TypewakeProjectCostSite
 	if len(rows) != 0 {
@@ -638,7 +638,7 @@ func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFil
 	}()
 	out := TypewakeRelationCostReport{
 		SchemaVersion:              1,
-		File:                       file.FileName(),
+		File:                       string(file.FileName()),
 		Line:                       line,
 		FileCheckInstantiations:    c.TotalInstantiationCount - start,
 		ConstraintChecks:           make([]TypewakeConstraintCost, 0, capture.constraints.retained),
@@ -663,9 +663,9 @@ func (c *Checker) TypewakeRelationCosts(ctx context.Context, file *ast.SourceFil
 			InclusiveInstantiations: check.inclusive,
 		}
 		if check.parameter != nil {
-			item.Parameter = check.parameter.Name
-			if len(check.parameter.Declarations) != 0 {
-				node := check.parameter.Declarations[0]
+			item.Parameter = check.parameter.Name()
+			if len(check.parameter.Declarations()) != 0 {
+				node := check.parameter.Declarations()[0]
 				if declarationFile := ast.GetSourceFileOfNode(node); declarationFile != nil && node.Pos() >= 0 {
 					span := typewakeRelationSpan(declarationFile, node)
 					item.ParameterDeclaration = &span

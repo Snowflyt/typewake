@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/checker"
-	"github.com/microsoft/typescript-go/internal/compiler"
-	"github.com/microsoft/typescript-go/internal/core"
-	"github.com/microsoft/typescript-go/internal/execute/tsc"
-	"github.com/microsoft/typescript-go/internal/scanner"
+	"github.com/microsoft/TypeScript/tsc/internal/ast"
+	"github.com/microsoft/TypeScript/tsc/internal/checker"
+	"github.com/microsoft/TypeScript/tsc/internal/compiler"
+	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/execute/tsc"
+	"github.com/microsoft/TypeScript/tsc/internal/scanner"
 )
 
 func runTypewakeHotspots(args []string) int {
@@ -42,9 +42,10 @@ func runTypewakeHotspots(args []string) int {
 	options.NoEmit = core.TSTrue
 	options.NoCheck = core.TSFalse
 	options.SingleThreaded = core.TSTrue
-	host := compiler.NewCachedFSCompilerHost(sys.GetCurrentDirectory(), sys.FS(), sys.DefaultLibraryPath(), cache, nil)
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: config, Host: host})
+	host := compiler.NewCachedFSCompilerHost(sys.FS(), sys.DefaultLibraryPath(), cache, nil, nil)
 	ctx := context.Background()
+	// NewProgram only fails when its context is cancelled.
+	program, _ := compiler.NewProgram(ctx, compiler.ProgramOptions{Config: config, Host: host})
 	var owned uint64
 	var rows []checker.TypewakeHotspot
 	messages := compiler.GetDiagnosticsOfAnyProgram(ctx, program, nil, false, program.GetBindDiagnostics,
@@ -73,7 +74,7 @@ func runTypewakeHotspots(args []string) int {
 	for _, row := range rows {
 		file := row.File
 		if !strings.HasPrefix(file, "bundled:///") {
-			if rel, err := filepath.Rel(sys.GetCurrentDirectory(), file); err == nil {
+			if rel, err := filepath.Rel(string(sys.GetCurrentDirectory()), file); err == nil {
 				file = filepath.ToSlash(rel)
 			}
 		}
